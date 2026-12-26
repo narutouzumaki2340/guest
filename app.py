@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-🥷 NARUTO GUEST GENERATOR — WEB EDITION
-Flask web app for Railway / GitHub deployment
-- Web UI for generating guest accounts
-- Login/Logout system
-- File download
-- Admin panel
-- SQLite database
+🥷 NARUTO GUEST GENERATOR — ULTIMATE WEB EDITION v3.0
+- CLI + Web dual mode (Railway ready)
+- IP detection + 1 IP = 1 account limit
+- Admin IP unblock system
+- Persistent file storage + Download history
+- Advanced Admin Panel
+- Glassmorphism Neon UI
 """
 
 import os
@@ -22,7 +22,7 @@ import re
 import sqlite3
 import threading
 import traceback
-import asyncio
+import argparse
 from datetime import datetime, timezone
 from typing import Dict, Optional, List, Any, Tuple
 from functools import wraps
@@ -31,7 +31,8 @@ import requests
 import httpx
 from flask import (
     Flask, render_template_string, request, redirect, url_for,
-    session, flash, send_file, jsonify, abort, make_response
+    session, flash, send_file, jsonify, abort, Response,
+    stream_with_context
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 from Crypto.Cipher import AES
@@ -52,13 +53,21 @@ DB_FILE = os.path.join(BASE_DIR, "naruto_web.db")
 ACCOUNTS_DIR = os.path.join(BASE_DIR, "ACCOUNT")
 os.makedirs(ACCOUNTS_DIR, exist_ok=True)
 
-SECRET_KEY = os.environ.get("SECRET_KEY", "naruto-uzumaki-super-secret-key-change-me")
+SECRET_KEY = os.environ.get("SECRET_KEY", "naruto-uzumaki-ultimate-secret-change-me")
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "naruto123")
 PORT = int(os.environ.get("PORT", 8080))
+HOST = os.environ.get("HOST", "0.0.0.0")
 
 NAME_PREFIX = "NARUTO_"
 MAX_ACCOUNTS = 9999
+DEV_TELEGRAM = "https://t.me/Naruto_Uzumaki2675"
+DEV_NAME = "NARUTO UZUMAKI"
+BOT_NAME = "NARUTO GUEST GENERATOR"
+BOT_VERSION = "3.0.0"
+
+# 1 IP = 1 account limit
+IP_LIMIT_ENABLED = os.environ.get("IP_LIMIT_ENABLED", "1") == "1"
 
 # ==================== GARENA CONFIG ====================
 class Config:
@@ -80,9 +89,6 @@ class Config:
         "ME": "ar", "CIS": "ru", "TH": "th", "EU": "en", "US": "en",
         "SAC": "es", "LK": "en", "VN": "vi", "BR": "pt", "NA": "en"
     }
-    BRAND = "NARUTO"
-    PASSWORD_PREFIX = "NARUTO"
-    NICK_PREFIX = NAME_PREFIX
 
 REGION_LIST = ["BD", "IND", "PK", "SG", "ID", "ME", "TH", "EU", "US", "SAC", "LK", "VN", "BR", "NA", "CIS"]
 
@@ -133,7 +139,6 @@ _HTTP_REL_OVERRIDE: Dict[str, str] = {}
 _FIELD_102_BYTES = bytes.fromhex("4a521717585a5f0848530e170e58110d173a5d0508545c730914076a1507525b436b5a0162")
 _FILE_LOCK = threading.Lock()
 
-# Cancel flags — per user
 cancel_flags: Dict[int, bool] = {}
 active_jobs: Dict[int, bool] = {}
 
@@ -208,13 +213,49 @@ def _rel_candidates(release_v: str) -> List[str]:
     rv = str(release_v or "OB56").strip() or "OB56"
     return ["OB56" if rv == "OB55" else rv]
 
+# ==================== LIVE LOG BUS ====================
+class LogBus:
+    def __init__(self):
+        self._subs: Dict[int, List[Tuple]] = {}
+        self._lock = threading.Lock()
+
+    def emit(self, user_id: int, level: str, msg: str, detail: str = ""):
+        with self._lock:
+            subs = self._subs.get(user_id, [])
+            payload = {
+                "ts": datetime.now().strftime("%H:%M:%S"),
+                "level": level,
+                "msg": msg,
+                "detail": detail,
+            }
+            for q in subs:
+                try: q.append(payload)
+                except Exception: pass
+
+    def subscribe(self, user_id: int):
+        q: List[Dict] = []
+        with self._lock:
+            self._subs.setdefault(user_id, []).append(q)
+        return q
+
+    def unsubscribe(self, user_id: int, q):
+        with self._lock:
+            subs = self._subs.get(user_id, [])
+            if q in subs: subs.remove(q)
+
+log_bus = LogBus()
+
+def _emit(uid: int, level: str, msg: str, detail: str = ""):
+    log_bus.emit(uid, level, msg, detail)
+
 # ==================== VERSION CONFIG ====================
-def fetch_version_config(region: str = "BD", session: Optional[requests.Session] = None):
+def fetch_version_config(region: str = "BD", session: Optional[requests.Session] = None, uid: int = 0):
     reg = region.upper()
     if reg in _VERSION_CONFIG_CACHE: return _VERSION_CONFIG_CACHE[reg]
     app_version = "1.135.1"; s = session or requests.Session()
     _ps_pkg = "com.garena.game.ffi" if reg == "IND" else "com.dts.freefireth"
     try:
+        _emit(uid, "http", f"GET play.google.com → {_ps_pkg}", "")
         ps = s.get(f"https://play.google.com/store/apps/details?id={_ps_pkg}&hl=en&gl=US",
                    headers={"User-Agent": "Mozilla/5.0"}, timeout=3, verify=False)
         if ps.status_code == 200:
@@ -223,7 +264,9 @@ def fetch_version_config(region: str = "BD", session: Optional[requests.Session]
                 best = max(matches, key=lambda v: tuple(int(x) for x in v.split(".")))
                 if tuple(int(x) for x in best.split(".")) >= (1, 135, 1):
                     app_version = best
-    except Exception: pass
+            _emit(uid, "success", f"Play Store version → {app_version}", f"HTTP {ps.status_code}")
+    except Exception as e:
+        _emit(uid, "warn", f"Play Store fetch failed", str(e)[:120])
     lang = Config.REGION_LANG.get(reg, "en")
     url = (f"https://version.ggwhitehawk.com/live/ver.php?version={app_version}"
            f"&lang={lang}&device=android&channel=android&appstore=googleplay"
@@ -231,6 +274,7 @@ def fetch_version_config(region: str = "BD", session: Optional[requests.Session]
     res = ("OB56", "1.135.3", "https://loginbp.ppmainecoonghj.com/",
            "https://ffmconnect.ppmainecoonghj.com", app_version)
     try:
+        _emit(uid, "http", f"GET ver.php → region={reg}", "")
         r = s.get(url, timeout=5, verify=False)
         if r.status_code == 200:
             j = r.json()
@@ -242,7 +286,9 @@ def fetch_version_config(region: str = "BD", session: Optional[requests.Session]
             if j.get("vercfg_sign") and reg not in _VERCFG_SIGN_CACHE:
                 _VERCFG_SIGN_CACHE[reg] = str(j["vercfg_sign"])
             res = (latest_release, remote_version, server_url, gop_1, app_version)
-    except Exception: pass
+            _emit(uid, "success", f"Version config loaded", f"rel={latest_release} gv={remote_version}")
+    except Exception as e:
+        _emit(uid, "warn", "ver.php fetch failed", str(e)[:120])
     _VERSION_CONFIG_CACHE[reg] = res
     return res
 
@@ -342,9 +388,13 @@ def generate_password() -> str:
 
 # ==================== GARENA CLIENT ====================
 class GarenaClient:
-    def __init__(self, session=None):
+    def __init__(self, session=None, uid: int = 0):
         self.session = session or requests.Session()
         self.last_error = ""
+        self.uid = uid
+
+    def _log(self, level: str, msg: str, detail: str = ""):
+        _emit(self.uid, level, msg, detail)
 
     @staticmethod
     def _unity_headers(host_hdr, rver, auth_token=""):
@@ -372,19 +422,26 @@ class GarenaClient:
                 "Authorization": f"Signature {sig}",
             }
             try:
+                self._log("http", "POST guest:register", f"attempt {att+1}")
                 resp = self.session.post(url, headers=headers, data=data_str, verify=False, timeout=10)
                 if resp.status_code == 200:
                     rj = resp.json()
                     uid = rj.get("data", {}).get("uid") or rj.get("uid")
                     if uid:
-                        self.last_error = ""; return int(uid)
+                        self.last_error = ""
+                        self._log("success", f"Guest registered → uid={uid}", "HTTP 200")
+                        return int(uid)
                     self.last_error = "guest:register missing uid"
+                    self._log("warn", "guest:register missing uid", resp.text[:120])
                 elif resp.status_code == 429 or "too_many_requests" in resp.text:
+                    self._log("warn", "429 rate limited — retrying", "")
                     time.sleep(random.uniform(0.4, 1.2)); continue
                 else:
                     self.last_error = f"guest:register HTTP {resp.status_code}"
+                    self._log("error", f"guest:register HTTP {resp.status_code}", resp.text[:120])
             except Exception as e:
                 self.last_error = f"err: {e}"
+                self._log("error", "guest:register exception", str(e)[:120])
             time.sleep(0.15 * (att + 1))
         return None
 
@@ -400,17 +457,24 @@ class GarenaClient:
                 "User-Agent": random.choice(USER_AGENTS),
             }
             try:
+                self._log("http", "POST token:grant", f"uid={uid} attempt {att+1}")
                 resp = self.session.post(url, headers=headers, json=body, verify=False, timeout=10)
                 if resp.status_code == 200:
                     data = resp.json().get("data", {})
-                    if "open_id" in data and "access_token" in data: return data
+                    if "open_id" in data and "access_token" in data:
+                        self._log("success", "Token granted", f"open_id={str(data['open_id'])[:12]}...")
+                        return data
                     self.last_error = "token:grant bad body"
+                    self._log("warn", "token:grant bad body", resp.text[:120])
                 elif resp.status_code == 429:
+                    self._log("warn", "429 rate limited — retrying", "")
                     time.sleep(random.uniform(0.3, 0.8)); continue
                 else:
                     self.last_error = f"token:grant HTTP {resp.status_code}"
+                    self._log("error", f"token:grant HTTP {resp.status_code}", resp.text[:120])
             except Exception as e:
                 self.last_error = f"err: {e}"
+                self._log("error", "token:grant exception", str(e)[:120])
             time.sleep(0.15 * (att + 1))
         return None
 
@@ -430,16 +494,21 @@ class GarenaClient:
                 hdrs = self._unity_headers(host_hdr, rver)
                 for _ in range(2):
                     try:
+                        self._log("http", f"POST MajorRegister", f"nick={cand[:18]}... rel={rver}")
                         with httpx.Client(verify=False, follow_redirects=True) as hx:
                             resp = hx.post(url, headers=hdrs, content=payload, timeout=10.0)
                         if resp.status_code == 200:
                             _HTTP_REL_OVERRIDE[host_hdr] = rver
+                            self._log("success", f"Nick accepted → {cand}", "HTTP 200")
                             return cand
                         low = resp.text.lower()
                         if "dirty" in low or "exist" in low or "invalid" in low:
-                            dirty = True; break
+                            dirty = True
+                            self._log("warn", "Nick rejected — trying next", low[:80])
+                            break
                         if resp.status_code in (401, 500): break
-                    except Exception: pass
+                    except Exception as e:
+                        self._log("error", "MajorRegister exception", str(e)[:120])
                     time.sleep(0.1)
                 if dirty: break
         return None
@@ -451,11 +520,17 @@ class GarenaClient:
             for rver in _rel_candidates(release_version):
                 hdrs = self._unity_headers(host_hdr, rver)
                 try:
+                    self._log("http", "POST MajorLogin", f"rel={rver}")
                     with httpx.Client(verify=False, follow_redirects=True) as hx:
                         resp = hx.post(url, headers=hdrs, content=payload, timeout=8.0)
-                    if resp.status_code in (401, 500): continue
-                    if resp.status_code != 200 or len(resp.content) < 40: break
+                    if resp.status_code in (401, 500):
+                        self._log("warn", f"MajorLogin HTTP {resp.status_code}", "")
+                        continue
+                    if resp.status_code != 200 or len(resp.content) < 40:
+                        self._log("warn", f"MajorLogin bad response", f"len={len(resp.content)}")
+                        break
                     if b"Protection Bypass" in resp.content or b"account banned" in resp.content.lower():
+                        self._log("error", "Account banned / bypass", "")
                         return None
                     best, best_score, best_off = None, -1, 0
                     for off in [0, 64, 48, 32, 80, 16, 128, 8, 96, 60, 56, 40, 24, 20, 12, 4]:
@@ -472,8 +547,11 @@ class GarenaClient:
                         _HTTP_REL_OVERRIDE[host_hdr] = rver
                         best["__RAW_HEX__"] = resp.content.hex()
                         best["__OFFSET__"] = best_off
+                        self._log("success", "MajorLogin → JWT received", f"offset={best_off} fields={len(best)}")
                         return best
-                except Exception: time.sleep(0.05)
+                except Exception as e:
+                    self._log("error", "MajorLogin exception", str(e)[:120])
+                    time.sleep(0.05)
         return None
 
     def choose_region(self, region, jwt_token, login_url, release_version):
@@ -483,11 +561,16 @@ class GarenaClient:
         for rver in _rel_candidates(release_version):
             hdrs = self._unity_headers(host_hdr, rver, jwt_token)
             try:
+                self._log("http", "POST ChooseRegion", f"region={region.upper()}")
                 with httpx.Client(verify=False, follow_redirects=True) as hx:
                     r = hx.post(url, headers=hdrs, content=payload, timeout=6.0)
-                if r.status_code == 200: _HTTP_REL_OVERRIDE[host_hdr] = rver; return True
+                if r.status_code == 200:
+                    _HTTP_REL_OVERRIDE[host_hdr] = rver
+                    self._log("success", f"Region set → {region.upper()}", "HTTP 200")
+                    return True
                 if r.status_code not in (401, 500): return False
-            except Exception: return False
+            except Exception as e:
+                self._log("error", "ChooseRegion exception", str(e)[:120]); return False
         return False
 
     def get_login_data(self, payload, jwt_token, server_url, release_version):
@@ -496,17 +579,23 @@ class GarenaClient:
         for rver in _rel_candidates(release_version):
             hdrs = self._unity_headers(host_hdr, rver, jwt_token)
             try:
+                self._log("http", "POST GetLoginData", f"host={host_hdr}")
                 with httpx.Client(verify=False, follow_redirects=True) as hx:
                     resp = hx.post(url, headers=hdrs, content=payload, timeout=10.0)
                 if resp.status_code in (401, 500): continue
-                if resp.status_code != 200 or len(resp.content) < 20: return None
+                if resp.status_code != 200 or len(resp.content) < 20:
+                    self._log("warn", "GetLoginData empty", f"len={len(resp.content)}")
+                    return None
                 for off in [0, 64, 48, 32, 16, 8, 4]:
                     if off >= len(resp.content): continue
                     cand = decode_protobuf_dict(resp.content[off:])
                     if cand and any((k in cand or int(k) in cand) for k in ("6", "7", "14", "4", "1")):
-                        _HTTP_REL_OVERRIDE[host_hdr] = rver; return cand
+                        _HTTP_REL_OVERRIDE[host_hdr] = rver
+                        self._log("success", "GetLoginData parsed", f"fields={len(cand)}")
+                        return cand
                 return None
-            except Exception: return None
+            except Exception as e:
+                self._log("error", "GetLoginData exception", str(e)[:120]); return None
         return None
 
     def choose_newbie_choice(self, access_token, jwt_token, login_url, release_version):
@@ -517,11 +606,16 @@ class GarenaClient:
         for rver in _rel_candidates(release_version):
             hdrs = self._unity_headers(host_hdr, rver, auth_token)
             try:
+                self._log("http", "POST ChooseNewbieChoice", "")
                 with httpx.Client(verify=False, follow_redirects=True) as hx:
                     r = hx.post(url, headers=hdrs, content=payload, timeout=6.0)
-                if r.status_code == 200: _HTTP_REL_OVERRIDE[host_hdr] = rver; return True
+                if r.status_code == 200:
+                    _HTTP_REL_OVERRIDE[host_hdr] = rver
+                    self._log("success", "Newbie choice set", "HTTP 200")
+                    return True
                 if r.status_code not in (401, 500): return False
-            except Exception: return False
+            except Exception as e:
+                self._log("error", "ChooseNewbieChoice exception", str(e)[:120]); return False
         return False
 
 # ==================== ACCOUNT GENERATOR ====================
@@ -529,7 +623,7 @@ class AccountGenerator:
     @classmethod
     def create_one(cls, region="BD", prefix=None, session=None,
                    custom_password=None, active_mode=True, user_id=None):
-        api = GarenaClient(session)
+        api = GarenaClient(session, uid=user_id or 0)
 
         def _gd(rj, k):
             if not rj: return None
@@ -544,7 +638,7 @@ class AccountGenerator:
                 return cancel_flags.get(user_id, False)
             return False
 
-        release_v, game_version, login_url, gop_url, app_version = fetch_version_config(region, api.session)
+        release_v, game_version, login_url, gop_url, app_version = fetch_version_config(region, api.session, user_id or 0)
         lang = Config.REGION_LANG.get(region.upper(), "en")
 
         for _attempt in range(2):
@@ -632,7 +726,8 @@ class AccountGenerator:
                     "jwt_token": jwt_token,
                 }
                 return record
-            except Exception:
+            except Exception as e:
+                _emit(user_id or 0, "error", "create_one exception", str(e)[:120])
                 time.sleep(0.05)
         return None
 
@@ -648,7 +743,9 @@ def init_db():
         banned INTEGER DEFAULT 0,
         ban_reason TEXT DEFAULT '',
         total_generated INTEGER DEFAULT 0,
-        created_at TEXT
+        created_at TEXT,
+        last_ip TEXT DEFAULT '',
+        last_login TEXT DEFAULT ''
     )""")
     c.execute("""CREATE TABLE IF NOT EXISTS accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -656,6 +753,26 @@ def init_db():
         uid TEXT, password TEXT,
         account_name TEXT, region TEXT, status TEXT,
         jwt_token TEXT, access_token TEXT, account_id TEXT,
+        created_at TEXT,
+        ip_address TEXT DEFAULT ''
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS ip_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ip_address TEXT UNIQUE,
+        user_id INTEGER,
+        account_uid TEXT,
+        created_at TEXT,
+        blocked INTEGER DEFAULT 0,
+        unblocked_by INTEGER DEFAULT 0,
+        unblocked_at TEXT DEFAULT ''
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        filename TEXT,
+        file_type TEXT,
+        account_count INTEGER,
+        region TEXT,
         created_at TEXT
     )""")
     c.execute("""CREATE TABLE IF NOT EXISTS logs (
@@ -707,17 +824,26 @@ def db_get_user(user_id):
     except Exception:
         return None
 
-def db_record_account(user_id: int, acc: Dict[str, Any]):
+def db_update_user_ip(user_id, ip):
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute("UPDATE users SET last_ip=?, last_login=? WHERE id=?",
+                  (ip, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), user_id))
+        conn.commit(); conn.close()
+    except Exception: pass
+
+def db_record_account(user_id: int, acc: Dict[str, Any], ip_address: str = ""):
     try:
         conn = _db_connect(); c = conn.cursor()
         c.execute(
             "INSERT INTO accounts (user_id, uid, password, account_name, region, status, "
-            "jwt_token, access_token, account_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "jwt_token, access_token, account_id, created_at, ip_address) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (user_id, acc.get("uid"), acc.get("password"),
              acc.get("Account_name"), acc.get("region"),
              acc.get("status"), acc.get("jwt_token"),
              acc.get("access_token"), acc.get("account_id"),
-             acc.get("created")))
+             acc.get("created"), ip_address))
         c.execute("UPDATE users SET total_generated = total_generated + 1 WHERE id = ?", (user_id,))
         conn.commit(); conn.close()
     except Exception: pass
@@ -752,7 +878,7 @@ def db_unban_user(user_id: int) -> bool:
 def db_get_all_users() -> List[Tuple]:
     try:
         conn = _db_connect(); c = conn.cursor()
-        c.execute("SELECT id, username, total_generated, banned, created_at FROM users ORDER BY id DESC")
+        c.execute("SELECT id, username, total_generated, banned, created_at, last_ip, last_login FROM users ORDER BY id DESC")
         rows = c.fetchall(); conn.close()
         return rows
     except Exception:
@@ -787,15 +913,146 @@ def db_get_global_stats() -> Dict[str, Any]:
         by_region = c.fetchall()
         c.execute("SELECT COUNT(*) FROM accounts WHERE status = 'ACTIVE'"); active = c.fetchone()[0]
         c.execute("SELECT id, username, total_generated FROM users ORDER BY total_generated DESC LIMIT 10")
-        top_users = c.fetchall(); conn.close()
+        top_users = c.fetchall()
+        c.execute("SELECT COUNT(*) FROM ip_records"); total_ips = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM ip_records WHERE blocked = 1"); blocked_ips = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM files"); total_files = c.fetchone()[0]
+        conn.close()
         return {"total_users": total_users, "banned_users": banned_users,
                 "total_accounts": total_accounts, "active_accounts": active,
-                "by_region": by_region, "top_users": top_users}
+                "by_region": by_region, "top_users": top_users,
+                "total_ips": total_ips, "blocked_ips": blocked_ips,
+                "total_files": total_files}
     except Exception:
         return {"total_users": 0, "banned_users": 0, "total_accounts": 0,
-                "active_accounts": 0, "by_region": [], "top_users": []}
+                "active_accounts": 0, "by_region": [], "top_users": [],
+                "total_ips": 0, "blocked_ips": 0, "total_files": 0}
 
-# ==================== FILE WRITER ====================
+# ==================== IP LIMIT SYSTEM ====================
+def db_check_ip_limit(ip_address: str) -> Tuple[bool, str]:
+    """
+    Check if this IP can create an account.
+    Returns (allowed, reason)
+    Rules:
+    - If IP already has an account AND not unblocked → block
+    - If IP is in blocked list → block
+    - Admin bypasses limit
+    """
+    if not IP_LIMIT_ENABLED:
+        return True, "IP limit disabled"
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute("SELECT blocked, unblocked_by, user_id, account_uid FROM ip_records WHERE ip_address = ?", (ip_address,))
+        row = c.fetchone()
+        if row:
+            blocked, unblocked_by, owner_user_id, owner_uid = row
+            # If admin unblocked this IP → allow
+            if unblocked_by:
+                conn.close()
+                return True, "IP was unblocked by admin"
+            # If blocked → block
+            if blocked:
+                conn.close()
+                return False, "IP is blocked"
+            # Already has an account
+            conn.close()
+            return False, f"IP already has account (uid={owner_uid or 'N/A'})"
+        conn.close()
+        return True, "IP allowed"
+    except Exception as e:
+        return True, f"IP check error: {e}"
+
+def db_register_ip(ip_address: str, user_id: int, account_uid: str):
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute(
+            "INSERT INTO ip_records (ip_address, user_id, account_uid, created_at, blocked) "
+            "VALUES (?,?,?,?,0) "
+            "ON CONFLICT(ip_address) DO UPDATE SET user_id=?, account_uid=?, created_at=?",
+            (ip_address, user_id, account_uid,
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+             user_id, account_uid, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        )
+        conn.commit(); conn.close()
+    except Exception: pass
+
+def db_get_all_ips() -> List[Tuple]:
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute("SELECT id, ip_address, user_id, account_uid, created_at, blocked, unblocked_by, unblocked_at FROM ip_records ORDER BY id DESC")
+        rows = c.fetchall(); conn.close()
+        return rows
+    except Exception:
+        return []
+
+def db_block_ip(ip_address: str) -> bool:
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute("UPDATE ip_records SET blocked = 1 WHERE ip_address = ?", (ip_address,))
+        affected = c.rowcount; conn.commit(); conn.close()
+        return affected > 0
+    except Exception:
+        return False
+
+def db_unblock_ip(ip_address: str, admin_id: int) -> bool:
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute("UPDATE ip_records SET blocked = 0, unblocked_by = ?, unblocked_at = ? WHERE ip_address = ?",
+                  (admin_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), ip_address))
+        affected = c.rowcount; conn.commit(); conn.close()
+        return affected > 0
+    except Exception:
+        return False
+
+def db_add_ip_manually(ip_address: str, admin_id: int):
+    """Add IP as unblocked (so they can create a new account)"""
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute(
+            "INSERT INTO ip_records (ip_address, user_id, account_uid, created_at, blocked, unblocked_by, unblocked_at) "
+            "VALUES (?,?,?,?,0,?,?) "
+            "ON CONFLICT(ip_address) DO UPDATE SET blocked=0, unblocked_by=?, unblocked_at=?, account_uid='' ",
+            (ip_address, admin_id, '',
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+             admin_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+             admin_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        )
+        conn.commit(); conn.close()
+        return True
+    except Exception:
+        return False
+
+# ==================== FILE HISTORY ====================
+def db_record_file(user_id: int, filename: str, file_type: str, count: int, region: str):
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute("INSERT INTO files (user_id, filename, file_type, account_count, region, created_at) VALUES (?,?,?,?,?,?)",
+                  (user_id, filename, file_type, count, region,
+                   datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit(); conn.close()
+    except Exception: pass
+
+def db_get_user_files(user_id: int, limit: int = 50) -> List[Tuple]:
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute("SELECT filename, file_type, account_count, region, created_at FROM files "
+                  "WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit))
+        rows = c.fetchall(); conn.close()
+        return rows
+    except Exception:
+        return []
+
+def db_get_all_files(limit: int = 100) -> List[Tuple]:
+    try:
+        conn = _db_connect(); c = conn.cursor()
+        c.execute("SELECT f.filename, f.file_type, f.account_count, f.region, f.created_at, u.username "
+                  "FROM files f LEFT JOIN users u ON f.user_id = u.id ORDER BY f.id DESC LIMIT ?", (limit,))
+        rows = c.fetchall(); conn.close()
+        return rows
+    except Exception:
+        return []
+
+# ==================== FILE WRITERS (TXT + JSON) ====================
 def _write_batch_txt_file(accounts: List[Dict[str, Any]], filepath: str, user_info: dict = None) -> bool:
     try:
         with open(filepath, "w", encoding="utf-8") as f:
@@ -823,6 +1080,24 @@ def _write_batch_txt_file(accounts: List[Dict[str, Any]], filepath: str, user_in
                 f.write(f"└{'─' * 58}\n\n")
             f.write("=" * 62 + "\n")
             f.write("🥷 Generated by NARUTO GUEST GENERATOR 🥷\n")
+            f.write(f"📱 Support: {DEV_TELEGRAM}\n")
+        return True
+    except Exception:
+        return False
+
+def _write_batch_json_file(accounts: List[Dict[str, Any]], filepath: str, user_info: dict = None) -> bool:
+    try:
+        payload = {
+            "generator": BOT_NAME,
+            "version": BOT_VERSION,
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "total": len(accounts),
+            "prefix": NAME_PREFIX,
+            "requested_by": user_info or {},
+            "accounts": accounts,
+        }
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
         return True
     except Exception:
         return False
@@ -830,6 +1105,14 @@ def _write_batch_txt_file(accounts: List[Dict[str, Any]], filepath: str, user_in
 # ==================== FLASK APP ====================
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
+
+def get_client_ip() -> str:
+    """Get real client IP (behind proxy)."""
+    if request.headers.get("X-Forwarded-For"):
+        return request.headers.get("X-Forwarded-For").split(",")[0].strip()
+    if request.headers.get("X-Real-IP"):
+        return request.headers.get("X-Real-IP")
+    return request.remote_addr or "unknown"
 
 def login_required(f):
     @wraps(f)
@@ -865,28 +1148,249 @@ BASE_HTML = """
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>NARUTO GUEST GENERATOR</title>
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Rajdhani:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css" rel="stylesheet">
 <style>
-    body { background: #0d0d0d; color: #e0e0e0; font-family: 'Segoe UI', sans-serif; }
-    .navbar { background: linear-gradient(135deg, #1a1a2e, #16213e); border-bottom: 1px solid #ff6b35; }
-    .navbar-brand { color: #ff6b35 !important; font-weight: bold; }
-    .card { background: #1a1a2e; border: 1px solid #2a2a4a; border-radius: 12px; }
-    .btn-primary { background: #ff6b35; border-color: #ff6b35; color: #fff; }
-    .btn-primary:hover { background: #e55a2b; }
-    .form-control { background: #0d0d0d; border: 1px solid #2a2a4a; color: #e0e0e0; }
-    .form-control:focus { background: #0d0d0d; border-color: #ff6b35; color: #e0e0e0; box-shadow: 0 0 0 0.2rem rgba(255,107,53,0.25); }
-    .form-select { background: #0d0d0d; border: 1px solid #2a2a4a; color: #e0e0e0; }
-    .form-select:focus { background: #0d0d0d; border-color: #ff6b35; color: #e0e0e0; }
-    .alert-danger { background: #3a1a1a; border-color: #ff4444; color: #ff8888; }
-    .alert-success { background: #1a3a1a; border-color: #44ff44; color: #88ff88; }
-    .alert-warning { background: #3a3a1a; border-color: #ffaa44; color: #ffcc88; }
-    .table { color: #e0e0e0; }
-    .table thead th { border-color: #2a2a4a; color: #ff6b35; }
-    .table td { border-color: #2a2a4a; }
-    .badge-active { background: #1a5a1a; color: #88ff88; }
-    .badge-banned { background: #5a1a1a; color: #ff8888; }
-    a { color: #ff6b35; }
-    .footer { text-align: center; padding: 20px; color: #555; font-size: 0.85rem; border-top: 1px solid #2a2a4a; margin-top: 40px; }
+    :root {
+        --bg-1: #05060f;
+        --bg-2: #0a0e27;
+        --bg-3: #1a0b2e;
+        --neon: #ff6b35;
+        --neon-2: #ff2e63;
+        --cyan: #00d9ff;
+        --green: #00ff88;
+        --yellow: #ffcc00;
+        --red: #ff4444;
+        --card: rgba(15, 20, 45, 0.65);
+        --border: rgba(255, 107, 53, 0.25);
+        --text: #e8e8f0;
+        --muted: #8a8aa8;
+    }
+    * { box-sizing: border-box; }
+    body {
+        background: radial-gradient(circle at 15% 20%, #1a0b2e 0%, transparent 45%),
+                    radial-gradient(circle at 85% 80%, #0a1e3a 0%, transparent 45%),
+                    linear-gradient(135deg, var(--bg-1), var(--bg-2) 50%, var(--bg-3));
+        background-attachment: fixed;
+        color: var(--text);
+        font-family: 'Rajdhani', 'Segoe UI', sans-serif;
+        min-height: 100vh;
+        position: relative;
+        overflow-x: hidden;
+    }
+    body::before {
+        content: '';
+        position: fixed; inset: 0;
+        background-image:
+            linear-gradient(rgba(255,107,53,0.03) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(255,107,53,0.03) 1px, transparent 1px);
+        background-size: 40px 40px;
+        pointer-events: none; z-index: 0;
+    }
+    body::after {
+        content: '';
+        position: fixed; top: -50%; left: -50%;
+        width: 200%; height: 200%;
+        background: conic-gradient(from 0deg at 50% 50%,
+            transparent 0deg, rgba(255,107,53,0.08) 60deg,
+            transparent 120deg, rgba(0,217,255,0.06) 180deg,
+            transparent 240deg, rgba(255,46,99,0.08) 300deg, transparent 360deg);
+        animation: rotate-bg 30s linear infinite;
+        pointer-events: none; z-index: 0;
+    }
+    @keyframes rotate-bg { to { transform: rotate(360deg); } }
+    .container, .navbar, .footer { position: relative; z-index: 2; }
+
+    .navbar {
+        background: rgba(5, 6, 15, 0.75) !important;
+        backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+        border-bottom: 1px solid var(--border); padding: 12px 0;
+    }
+    .navbar-brand {
+        font-family: 'Orbitron', sans-serif; font-weight: 900; font-size: 1.4rem;
+        background: linear-gradient(135deg, var(--neon), var(--neon-2), var(--cyan));
+        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+        background-clip: text; letter-spacing: 1px;
+        text-shadow: 0 0 30px rgba(255,107,53,0.4);
+    }
+    .nav-link {
+        color: var(--text) !important; font-weight: 600;
+        padding: 8px 14px !important; border-radius: 8px;
+        transition: all 0.25s; position: relative;
+    }
+    .nav-link:hover {
+        color: var(--neon) !important;
+        background: rgba(255,107,53,0.1);
+        text-shadow: 0 0 12px rgba(255,107,53,0.6);
+    }
+
+    .card {
+        background: var(--card);
+        backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+        border: 1px solid var(--border); border-radius: 16px;
+        box-shadow: 0 8px 32px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.05);
+        transition: all 0.3s;
+    }
+    .card:hover {
+        border-color: rgba(255,107,53,0.5);
+        box-shadow: 0 12px 40px rgba(255,107,53,0.15), inset 0 1px 0 rgba(255,255,255,0.08);
+    }
+
+    .btn {
+        font-family: 'Rajdhani', sans-serif; font-weight: 700;
+        letter-spacing: 0.5px; border-radius: 10px;
+        transition: all 0.25s; border: none;
+    }
+    .btn-primary {
+        background: linear-gradient(135deg, var(--neon), var(--neon-2));
+        color: #fff; box-shadow: 0 4px 20px rgba(255,107,53,0.4);
+    }
+    .btn-primary:hover {
+        background: linear-gradient(135deg, var(--neon-2), var(--neon));
+        color: #fff; transform: translateY(-2px);
+        box-shadow: 0 8px 30px rgba(255,107,53,0.6);
+    }
+    .btn-outline-light { border: 1px solid rgba(255,255,255,0.25); color: var(--text); }
+    .btn-outline-light:hover { background: rgba(255,107,53,0.15); border-color: var(--neon); color: var(--neon); }
+    .btn-success { background: linear-gradient(135deg, #00b359, #00ff88); color: #000; box-shadow: 0 4px 20px rgba(0,255,136,0.3); }
+    .btn-danger { background: linear-gradient(135deg, #cc0000, #ff4444); color: #fff; box-shadow: 0 4px 20px rgba(255,68,68,0.3); }
+    .btn-danger:hover { transform: translateY(-2px); box-shadow: 0 8px 30px rgba(255,68,68,0.5); }
+    .btn-warning { background: linear-gradient(135deg, #cc9900, #ffcc00); color: #000; box-shadow: 0 4px 20px rgba(255,204,0,0.3); }
+
+    .form-control, .form-select {
+        background: rgba(5, 6, 15, 0.7);
+        border: 1px solid rgba(255,107,53,0.2);
+        color: var(--text); border-radius: 10px;
+        padding: 12px 16px; font-family: 'Rajdhani', sans-serif; font-weight: 500;
+    }
+    .form-control:focus, .form-select:focus {
+        background: rgba(5, 6, 15, 0.9);
+        border-color: var(--neon); color: var(--text);
+        box-shadow: 0 0 0 3px rgba(255,107,53,0.2);
+    }
+    .form-control::placeholder { color: var(--muted); }
+    .form-label { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 0.85rem; letter-spacing: 1px; }
+
+    .alert { border-radius: 12px; border: 1px solid; backdrop-filter: blur(10px); }
+    .alert-success { background: rgba(0,255,136,0.1); border-color: rgba(0,255,136,0.4); color: var(--green); }
+    .alert-danger { background: rgba(255,68,68,0.1); border-color: rgba(255,68,68,0.4); color: #ff8888; }
+    .alert-warning { background: rgba(255,204,0,0.1); border-color: rgba(255,204,0,0.4); color: var(--yellow); }
+    .alert-info { background: rgba(0,217,255,0.1); border-color: rgba(0,217,255,0.4); color: var(--cyan); }
+
+    .table { color: var(--text); }
+    .table thead th {
+        border-color: rgba(255,107,53,0.3); color: var(--neon);
+        font-family: 'Orbitron', sans-serif; font-size: 0.8rem;
+        text-transform: uppercase; letter-spacing: 1px;
+    }
+    .table td { border-color: rgba(255,107,53,0.15); }
+    .table-striped > tbody > tr:nth-of-type(odd) > td { background: rgba(255,255,255,0.02); }
+
+    .badge { font-weight: 700; padding: 6px 12px; border-radius: 8px; }
+    .badge-active { background: rgba(0,255,136,0.15); color: var(--green); border: 1px solid rgba(0,255,136,0.4); }
+    .badge-banned { background: rgba(255,68,68,0.15); color: #ff8888; border: 1px solid rgba(255,68,68,0.4); }
+    .badge-info { background: rgba(0,217,255,0.15); color: var(--cyan); border: 1px solid rgba(0,217,255,0.4); }
+    .badge-warn { background: rgba(255,204,0,0.15); color: var(--yellow); border: 1px solid rgba(255,204,0,0.4); }
+
+    .progress {
+        background: rgba(255,255,255,0.05); border-radius: 10px;
+        height: 22px; overflow: hidden; border: 1px solid rgba(255,107,53,0.2);
+    }
+    .progress-bar {
+        background: linear-gradient(90deg, var(--neon), var(--neon-2), var(--cyan));
+        background-size: 200% 100%;
+        animation: gradient-shift 2s linear infinite;
+        font-weight: 700; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+    }
+    @keyframes gradient-shift {
+        0% { background-position: 0% 50%; }
+        100% { background-position: 200% 50%; }
+    }
+
+    .log-console {
+        background: #03040a; border: 1px solid rgba(0,217,255,0.3);
+        border-radius: 12px; padding: 14px;
+        font-family: 'JetBrains Mono', 'Courier New', monospace;
+        font-size: 0.8rem; height: 300px; overflow-y: auto;
+        box-shadow: inset 0 0 30px rgba(0,217,255,0.05);
+    }
+    .log-console::-webkit-scrollbar { width: 8px; }
+    .log-console::-webkit-scrollbar-track { background: #0a0e27; border-radius: 4px; }
+    .log-console::-webkit-scrollbar-thumb { background: var(--neon); border-radius: 4px; }
+    .log-line { padding: 4px 6px; border-radius: 4px; margin-bottom: 2px; line-height: 1.4; word-break: break-word; }
+    .log-line.info { color: #7fa8ff; }
+    .log-line.success { color: var(--green); }
+    .log-line.warn { color: var(--yellow); }
+    .log-line.error { color: #ff6b6b; }
+    .log-line.http { color: var(--cyan); }
+    .log-ts { color: var(--muted); margin-right: 8px; }
+
+    .dev-fab {
+        position: fixed; bottom: 24px; right: 24px; z-index: 999;
+        display: flex; align-items: center; gap: 10px;
+        padding: 14px 22px;
+        background: linear-gradient(135deg, #0088cc, #00d9ff);
+        color: #fff; border-radius: 50px; text-decoration: none;
+        font-weight: 700; font-family: 'Rajdhani', sans-serif; letter-spacing: 0.5px;
+        box-shadow: 0 8px 30px rgba(0,217,255,0.5), 0 0 0 0 rgba(0,217,255,0.7);
+        animation: pulse-glow 2.5s infinite; transition: all 0.3s;
+    }
+    .dev-fab:hover {
+        color: #fff; transform: translateY(-4px) scale(1.05);
+        box-shadow: 0 12px 40px rgba(0,217,255,0.8);
+    }
+    .dev-fab i { font-size: 1.3rem; }
+    @keyframes pulse-glow {
+        0% { box-shadow: 0 8px 30px rgba(0,217,255,0.5), 0 0 0 0 rgba(0,217,255,0.7); }
+        70% { box-shadow: 0 8px 30px rgba(0,217,255,0.5), 0 0 0 18px rgba(0,217,255,0); }
+        100% { box-shadow: 0 8px 30px rgba(0,217,255,0.5), 0 0 0 0 rgba(0,217,255,0); }
+    }
+
+    .hero { text-align: center; padding: 40px 20px; }
+    .hero h1 {
+        font-family: 'Orbitron', sans-serif; font-weight: 900;
+        font-size: clamp(2rem, 5vw, 3.5rem);
+        background: linear-gradient(135deg, var(--neon), var(--neon-2), var(--cyan));
+        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+        background-clip: text; letter-spacing: 2px; margin-bottom: 10px;
+        text-shadow: 0 0 50px rgba(255,107,53,0.3);
+    }
+    .hero p { color: var(--muted); font-size: 1.1rem; }
+    .glow-divider {
+        height: 1px;
+        background: linear-gradient(90deg, transparent, var(--neon), var(--cyan), transparent);
+        margin: 30px 0; opacity: 0.5;
+    }
+    .stat-box {
+        background: rgba(15, 20, 45, 0.6); border: 1px solid var(--border);
+        border-radius: 14px; padding: 22px; text-align: center;
+        transition: all 0.3s;
+    }
+    .stat-box:hover {
+        border-color: var(--neon); transform: translateY(-3px);
+        box-shadow: 0 10px 30px rgba(255,107,53,0.2);
+    }
+    .stat-box h2 {
+        font-family: 'Orbitron', sans-serif; font-size: 2rem;
+        color: var(--neon); margin: 0;
+    }
+    .stat-box h5 { color: var(--muted); font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px; }
+
+    .footer {
+        text-align: center; padding: 30px 20px;
+        color: var(--muted); font-size: 0.85rem;
+        border-top: 1px solid var(--border); margin-top: 60px;
+        background: rgba(5,6,15,0.5);
+    }
+    .footer a { color: var(--neon); text-decoration: none; }
+    .footer a:hover { text-decoration: underline; }
+    code { color: var(--cyan); background: rgba(0,217,255,0.1); padding: 2px 6px; border-radius: 4px; }
+
+    @media (max-width: 768px) {
+        .dev-fab { padding: 12px 16px; font-size: 0.9rem; }
+        .dev-fab span { display: none; }
+    }
 </style>
 </head>
 <body>
@@ -899,17 +1403,18 @@ BASE_HTML = """
         <div class="collapse navbar-collapse" id="navMenu">
             <ul class="navbar-nav ms-auto">
                 {% if session.get('user_id') %}
-                <li class="nav-item"><a class="nav-link" href="/dashboard">🏠 Dashboard</a></li>
-                <li class="nav-item"><a class="nav-link" href="/generate">🚀 Generate</a></li>
-                <li class="nav-item"><a class="nav-link" href="/myaccounts">📁 My Accounts</a></li>
+                <li class="nav-item"><a class="nav-link" href="/dashboard"><i class="bi bi-house-door"></i> Dashboard</a></li>
+                <li class="nav-item"><a class="nav-link" href="/generate"><i class="bi bi-rocket-takeoff"></i> Generate</a></li>
+                <li class="nav-item"><a class="nav-link" href="/myaccounts"><i class="bi bi-folder"></i> My Accounts</a></li>
+                <li class="nav-item"><a class="nav-link" href="/downloads"><i class="bi bi-download"></i> Downloads</a></li>
                 {% if session.get('is_admin') %}
-                <li class="nav-item"><a class="nav-link" href="/admin">🛡️ Admin Panel</a></li>
+                <li class="nav-item"><a class="nav-link" href="/admin"><i class="bi bi-shield-lock"></i> Admin</a></li>
                 {% endif %}
-                <li class="nav-item"><a class="nav-link" href="/profile">👤 Profile</a></li>
-                <li class="nav-item"><a class="nav-link" href="/logout">🚪 Logout</a></li>
+                <li class="nav-item"><a class="nav-link" href="/profile"><i class="bi bi-person"></i> Profile</a></li>
+                <li class="nav-item"><a class="nav-link" href="/logout"><i class="bi bi-box-arrow-right"></i> Logout</a></li>
                 {% else %}
-                <li class="nav-item"><a class="nav-link" href="/login">🔑 Login</a></li>
-                <li class="nav-item"><a class="nav-link" href="/register">📝 Register</a></li>
+                <li class="nav-item"><a class="nav-link" href="/login"><i class="bi bi-box-arrow-in-right"></i> Login</a></li>
+                <li class="nav-item"><a class="nav-link" href="/register"><i class="bi bi-person-plus"></i> Register</a></li>
                 {% endif %}
             </ul>
         </div>
@@ -919,15 +1424,20 @@ BASE_HTML = """
     {% with messages = get_flashed_messages(with_categories=true) %}
         {% for category, message in messages %}
             <div class="alert alert-{{ category }} alert-dismissible fade show">{{ message }}
-                <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="alert"></button>
             </div>
         {% endfor %}
     {% endwith %}
     {% block content %}{% endblock %}
 </div>
 <div class="footer">
-    🥷 NARUTO GUEST GENERATOR &copy; {{ year }} — Developed by NARUTO UZUMAKI
+    🥷 <strong>NARUTO GUEST GENERATOR</strong> &copy; {{ year }} — v{{ version }}<br>
+    Developed by <a href="{{ dev_telegram }}" target="_blank">NARUTO UZUMAKI</a>
 </div>
+<a href="{{ dev_telegram }}" target="_blank" class="dev-fab" title="Contact Developer">
+    <i class="bi bi-telegram"></i>
+    <span>Developer</span>
+</a>
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 </body>
 </html>
@@ -937,19 +1447,26 @@ LOGIN_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
 <div class="row justify-content-center">
     <div class="col-md-5">
         <div class="card p-4">
-            <h3 class="text-center mb-3">🔑 Login</h3>
+            <div class="hero">
+                <h1>🔑 LOGIN</h1>
+                <p>Access your account</p>
+            </div>
             <form method="POST">
                 <div class="mb-3">
-                    <label class="form-label">Username</label>
+                    <label class="form-label"><i class="bi bi-person"></i> Username</label>
                     <input type="text" name="username" class="form-control" required autofocus>
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">Password</label>
+                    <label class="form-label"><i class="bi bi-key"></i> Password</label>
                     <input type="password" name="password" class="form-control" required>
                 </div>
-                <button type="submit" class="btn btn-primary w-100">Login</button>
+                <button type="submit" class="btn btn-primary w-100 py-2">
+                    <i class="bi bi-box-arrow-in-right"></i> Login
+                </button>
             </form>
-            <p class="text-center mt-3 mb-0">No account? <a href="/register">Register here</a></p>
+            <p class="text-center mt-3 mb-0" style="color: var(--muted);">
+                No account? <a href="/register" style="color: var(--neon);">Register here</a>
+            </p>
         </div>
     </div>
 </div>
@@ -959,158 +1476,313 @@ REGISTER_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
 <div class="row justify-content-center">
     <div class="col-md-5">
         <div class="card p-4">
-            <h3 class="text-center mb-3">📝 Register</h3>
+            <div class="hero">
+                <h1>📝 REGISTER</h1>
+                <p>Create a new account</p>
+            </div>
             <form method="POST">
                 <div class="mb-3">
-                    <label class="form-label">Username</label>
-                    <input type="text" name="username" class="form-control" required>
+                    <label class="form-label"><i class="bi bi-person"></i> Username</label>
+                    <input type="text" name="username" class="form-control" required minlength="3">
                 </div>
                 <div class="mb-3">
-                    <label class="form-label">Password</label>
-                    <input type="password" name="password" class="form-control" required>
+                    <label class="form-label"><i class="bi bi-key"></i> Password</label>
+                    <input type="password" name="password" class="form-control" required minlength="4">
                 </div>
-                <button type="submit" class="btn btn-primary w-100">Register</button>
+                <button type="submit" class="btn btn-primary w-100 py-2">
+                    <i class="bi bi-person-plus"></i> Register
+                </button>
             </form>
-            <p class="text-center mt-3 mb-0">Already have an account? <a href="/login">Login here</a></p>
+            <p class="text-center mt-3 mb-0" style="color: var(--muted);">
+                Already have an account? <a href="/login" style="color: var(--neon);">Login here</a>
+            </p>
         </div>
     </div>
 </div>
 """)
 
 DASHBOARD_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
-<div class="row">
-    <div class="col-12">
-        <div class="card p-4 mb-4">
-            <h2>🏠 Dashboard</h2>
-            <p>Welcome back, <strong>{{ user[1] }}</strong>! 🎉</p>
-            <div class="row mt-3">
-                <div class="col-md-4">
-                    <div class="card p-3 text-center">
-                        <h5>🎯 Total Generated</h5>
-                        <h2>{{ user[5] }}</h2>
-                    </div>
-                </div>
-                <div class="col-md-4">
-                    <div class="card p-3 text-center">
-                        <h5>📅 Joined</h5>
-                        <p>{{ user[6] }}</p>
-                    </div>
-                </div>
-                <div class="col-md-4">
-                    <div class="card p-3 text-center">
-                        <h5>📊 Status</h5>
-                        <span class="badge {{ 'badge-banned' if user[4] else 'badge-active' }} p-2">
-                            {{ 'Banned' if user[4] else 'Active' }}
-                        </span>
-                    </div>
-                </div>
-            </div>
-            <div class="mt-4">
-                <a href="/generate" class="btn btn-primary btn-lg">🚀 Generate Accounts</a>
-                <a href="/myaccounts" class="btn btn-outline-light btn-lg">📁 My Accounts</a>
-            </div>
+<div class="hero">
+    <h1>🏠 DASHBOARD</h1>
+    <p>Welcome back, <strong style="color: var(--neon);">{{ user[1] }}</strong>! 🎉</p>
+</div>
+<div class="row g-3">
+    <div class="col-md-3">
+        <div class="stat-box">
+            <h5><i class="bi bi-trophy"></i> Total Generated</h5>
+            <h2>{{ user[5] }}</h2>
         </div>
+    </div>
+    <div class="col-md-3">
+        <div class="stat-box">
+            <h5><i class="bi bi-calendar"></i> Joined</h5>
+            <p class="mb-0" style="color: var(--text);">{{ user[6] }}</p>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="stat-box">
+            <h5><i class="bi bi-globe"></i> Your IP</h5>
+            <p class="mb-0" style="color: var(--cyan);"><code>{{ user[7] or 'Unknown' }}</code></p>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="stat-box">
+            <h5><i class="bi bi-shield-check"></i> Status</h5>
+            <span class="badge {{ 'badge-banned' if user[4] else 'badge-active' }}">
+                {{ 'Banned' if user[4] else 'Active' }}
+            </span>
+        </div>
+    </div>
+</div>
+<div class="glow-divider"></div>
+<div class="card p-4">
+    <h3 style="font-family: Orbitron;">🚀 Quick Actions</h3>
+    <div class="d-flex flex-wrap gap-2 mt-3">
+        <a href="/generate" class="btn btn-primary btn-lg"><i class="bi bi-rocket-takeoff"></i> Generate Accounts</a>
+        <a href="/myaccounts" class="btn btn-outline-light btn-lg"><i class="bi bi-folder"></i> My Accounts</a>
+        <a href="/downloads" class="btn btn-outline-light btn-lg"><i class="bi bi-download"></i> Downloads</a>
+        <a href="/profile" class="btn btn-outline-light btn-lg"><i class="bi bi-person"></i> Profile</a>
     </div>
 </div>
 """)
 
 GENERATE_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
-<div class="card p-4">
-    <h2>🚀 Generate Guest Accounts</h2>
-    <form id="genForm">
-        <div class="mb-3">
-            <label class="form-label">Number of Accounts (1–9999)</label>
-            <input type="number" name="count" id="count" class="form-control" min="1" max="9999" value="1" required>
-        </div>
-        <div class="mb-3">
-            <label class="form-label">Region</label>
-            <select name="region" id="region" class="form-select">
-                {% for r in regions %}
-                <option value="{{ r }}">{{ r }}</option>
-                {% endfor %}
-            </select>
-        </div>
-        <button type="submit" class="btn btn-primary" id="genBtn">🚀 Start Generation</button>
-        <button type="button" class="btn btn-danger" id="cancelBtn" style="display:none;">❌ Cancel Process</button>
-    </form>
-    <div id="progress" class="mt-3" style="display:none;">
-        <div class="progress mb-2">
-            <div id="progressBar" class="progress-bar progress-bar-striped progress-bar-animated" style="width:0%"></div>
-        </div>
-        <p id="progressText" class="mb-1"></p>
+<div class="hero">
+    <h1>🚀 GENERATE ACCOUNTS</h1>
+    <p>Create Free Fire guest accounts with live status</p>
+</div>
+{% if ip_blocked %}
+<div class="card p-4 text-center" style="border-color: var(--red);">
+    <h2 style="color: var(--red); font-family: Orbitron;">🚫 IP LIMIT REACHED</h2>
+    <p style="font-size:1.1rem;">{{ ip_reason }}</p>
+    <div class="alert alert-warning mt-3">
+        <h5><i class="bi bi-exclamation-triangle"></i> আপনার এই IP থেকে একটি অ্যাকাউন্ট তৈরি করা আছে!</h5>
+        <p class="mb-2">আপনার যদি নতুন অ্যাকাউন্ট প্রয়োজন হয়, দয়া করে ডেভেলপারের সাথে যোগাযোগ করুন।</p>
+        <a href="{{ dev_telegram }}" target="_blank" class="btn btn-primary btn-lg mt-2">
+            <i class="bi bi-telegram"></i> Contact Developer
+        </a>
     </div>
-    <div id="result" class="mt-3"></div>
+</div>
+{% else %}
+<div class="row g-3">
+    <div class="col-lg-7">
+        <div class="card p-4">
+            <form id="genForm">
+                <div class="mb-3">
+                    <label class="form-label"><i class="bi bi-hash"></i> Number of Accounts (1–9999)</label>
+                    <input type="number" name="count" id="count" class="form-control" min="1" max="9999" value="1" required>
+                    <small style="color: var(--muted);">Each IP can create 1 account only.</small>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label"><i class="bi bi-globe"></i> Region</label>
+                    <select name="region" id="region" class="form-select">
+                        {% for r in regions %}
+                        <option value="{{ r }}" {{ 'selected' if r == 'BD' else '' }}>{{ r }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="d-flex gap-2">
+                    <button type="submit" class="btn btn-primary flex-fill py-2" id="genBtn">
+                        <i class="bi bi-play-fill"></i> Start Generation
+                    </button>
+                    <button type="button" class="btn btn-danger py-2" id="cancelBtn" style="display:none;">
+                        <i class="bi bi-x-circle"></i> Cancel
+                    </button>
+                </div>
+            </form>
+            <div id="progressWrap" class="mt-4" style="display:none;">
+                <div class="d-flex justify-content-between mb-2">
+                    <span style="color: var(--muted); font-weight: 600;">PROGRESS</span>
+                    <span id="progressPct" style="color: var(--neon); font-weight: 700;">0%</span>
+                </div>
+                <div class="progress">
+                    <div id="progressBar" class="progress-bar" style="width:0%">0%</div>
+                </div>
+                <div class="row g-2 mt-3">
+                    <div class="col-6 col-md-3">
+                        <div class="stat-box py-2">
+                            <h5 style="font-size:0.7rem;">Created</h5>
+                            <h2 id="createdCount" style="font-size:1.4rem;">0</h2>
+                        </div>
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <div class="stat-box py-2">
+                            <h5 style="font-size:0.7rem;">Failed</h5>
+                            <h2 id="failedCount" style="font-size:1.4rem; color: var(--red);">0</h2>
+                        </div>
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <div class="stat-box py-2">
+                            <h5 style="font-size:0.7rem;">Elapsed</h5>
+                            <h2 id="elapsedTime" style="font-size:1.4rem;">0s</h2>
+                        </div>
+                    </div>
+                    <div class="col-6 col-md-3">
+                        <div class="stat-box py-2">
+                            <h5 style="font-size:0.7rem;">Speed</h5>
+                            <h2 id="speedVal" style="font-size:1.4rem;">0/m</h2>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div id="result" class="mt-3"></div>
+        </div>
+    </div>
+    <div class="col-lg-5">
+        <div class="card p-4">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+                <h3 style="font-family: Orbitron; margin: 0;">📡 Live Console</h3>
+                <span class="badge badge-active" id="liveDot">● LIVE</span>
+            </div>
+            <div class="log-console" id="logConsole">
+                <div class="log-line info"><span class="log-ts">--:--:--</span> Waiting for generation...</div>
+            </div>
+        </div>
+    </div>
 </div>
 <script>
+const LEVEL_ICONS = {info: 'ℹ️', success: '✅', warn: '⚠️', error: '❌', http: '🌐'};
+let eventSource = null;
+let startTime = 0;
+let timerInterval = null;
+let created = 0;
+let failed = 0;
+
+function addLog(level, msg, detail, ts) {
+    const consoleEl = document.getElementById('logConsole');
+    const div = document.createElement('div');
+    div.className = 'log-line ' + level;
+    div.innerHTML = `<span class="log-ts">${ts || '--:--:--'}</span> ${LEVEL_ICONS[level] || '•'} ${msg}${detail ? ' <span style="color: var(--muted);">→ ' + detail + '</span>' : ''}`;
+    consoleEl.appendChild(div);
+    consoleEl.scrollTop = consoleEl.scrollHeight;
+    while (consoleEl.children.length > 200) consoleEl.removeChild(consoleEl.firstChild);
+}
+
+function updateStats(count) {
+    const pct = Math.min(100, Math.round((created / count) * 100));
+    document.getElementById('progressBar').style.width = pct + '%';
+    document.getElementById('progressBar').textContent = pct + '%';
+    document.getElementById('progressPct').textContent = pct + '%';
+    document.getElementById('createdCount').textContent = created;
+    document.getElementById('failedCount').textContent = failed;
+    const elapsed = Math.floor((Date.now() - startTime) / 1000);
+    document.getElementById('elapsedTime').textContent = elapsed + 's';
+    const speed = elapsed > 0 ? Math.round((created / elapsed) * 60) : 0;
+    document.getElementById('speedVal').textContent = speed + '/m';
+}
+
+function startTimer(count) {
+    clearInterval(timerInterval);
+    timerInterval = setInterval(() => updateStats(count), 500);
+}
+
+function stopTimer() { clearInterval(timerInterval); }
+
 document.getElementById('genForm').addEventListener('submit', function(e) {
     e.preventDefault();
-    const count = document.getElementById('count').value;
+    const count = parseInt(document.getElementById('count').value);
     const region = document.getElementById('region').value;
     const genBtn = document.getElementById('genBtn');
     const cancelBtn = document.getElementById('cancelBtn');
-    const progress = document.getElementById('progress');
-    const progressBar = document.getElementById('progressBar');
-    const progressText = document.getElementById('progressText');
+    const progressWrap = document.getElementById('progressWrap');
     const result = document.getElementById('result');
+    const consoleEl = document.getElementById('logConsole');
 
     genBtn.disabled = true;
     cancelBtn.style.display = 'inline-block';
-    progress.style.display = 'block';
-    progressBar.style.width = '0%';
-    progressText.textContent = 'Starting generation...';
+    cancelBtn.disabled = false;
+    progressWrap.style.display = 'block';
     result.innerHTML = '';
+    consoleEl.innerHTML = '';
+    created = 0; failed = 0;
+    startTime = Date.now();
+    document.getElementById('progressBar').style.width = '0%';
+    document.getElementById('progressBar').textContent = '0%';
+    document.getElementById('progressPct').textContent = '0%';
+    document.getElementById('createdCount').textContent = '0';
+    document.getElementById('failedCount').textContent = '0';
+    document.getElementById('elapsedTime').textContent = '0s';
+    document.getElementById('speedVal').textContent = '0/m';
 
-    const startTime = Date.now();
-    const eventSource = new EventSource(`/generate/stream?count=${count}&region=${region}`);
+    addLog('info', `Starting generation: ${count} accounts in ${region}`, '');
+    startTimer(count);
+
+    eventSource = new EventSource(`/generate/stream?count=${count}&region=${region}`);
 
     eventSource.onmessage = function(event) {
         const data = JSON.parse(event.data);
-        if (data.type === 'progress') {
-            const pct = Math.min(100, Math.round((data.done / count) * 100));
-            progressBar.style.width = pct + '%';
-            progressText.textContent = `Progress: ${data.done} / ${count}`;
+        if (data.type === 'log') {
+            addLog(data.level, data.msg, data.detail, data.ts);
+            if (data.level === 'error') failed++;
+        } else if (data.type === 'progress') {
+            created = data.done;
+            updateStats(count);
+        } else if (data.type === 'ip_blocked') {
+            eventSource.close(); stopTimer();
+            genBtn.disabled = false; cancelBtn.style.display = 'none';
+            result.innerHTML = `<div class="alert alert-warning">
+                <h5>🚫 IP Limit Reached</h5>
+                <p>${data.message}</p>
+                <a href="${data.dev_link}" target="_blank" class="btn btn-primary btn-sm">
+                    <i class="bi bi-telegram"></i> Contact Developer
+                </a>
+            </div>`;
         } else if (data.type === 'done') {
-            eventSource.close();
-            genBtn.disabled = false;
-            cancelBtn.style.display = 'none';
-            progressBar.style.width = '100%';
-            progressText.textContent = data.cancelled ? 'Process cancelled.' : 'Generation complete!';
+            eventSource.close(); stopTimer();
+            genBtn.disabled = false; cancelBtn.style.display = 'none';
+            created = data.created;
+            updateStats(count);
+            if (data.cancelled) addLog('warn', 'Process cancelled by user', '');
+            else addLog('success', `Generation complete: ${data.created} accounts`, '');
             if (data.file_url) {
-                result.innerHTML = `<div class="alert alert-success">
-                    ✅ Generated <strong>${data.created}</strong> accounts!
-                    <a href="${data.file_url}" class="btn btn-primary btn-sm ms-2">📥 Download File</a>
-                </div>`;
+                result.innerHTML = `
+                    <div class="alert alert-success">
+                        <h5 style="font-family: Orbitron;">✅ ${data.cancelled ? 'Cancelled' : 'Complete'} — ${data.created} accounts</h5>
+                        <p class="mb-2">Download your files (also saved in Downloads page):</p>
+                        <a href="${data.file_url}" class="btn btn-primary btn-sm">
+                            <i class="bi bi-file-earmark-text"></i> Download TXT
+                        </a>
+                        <a href="${data.json_url}" class="btn btn-success btn-sm">
+                            <i class="bi bi-file-earmark-code"></i> Download JSON
+                        </a>
+                    </div>`;
             } else {
-                result.innerHTML = '<div class="alert alert-warning">No accounts generated.</div>';
+                result.innerHTML = '<div class="alert alert-warning">No accounts were generated. Please try again.</div>';
             }
         } else if (data.type === 'error') {
-            eventSource.close();
-            genBtn.disabled = false;
-            cancelBtn.style.display = 'none';
+            eventSource.close(); stopTimer();
+            genBtn.disabled = false; cancelBtn.style.display = 'none';
+            addLog('error', data.message, '');
             result.innerHTML = `<div class="alert alert-danger">❌ ${data.message}</div>`;
         }
     };
 
     eventSource.onerror = function() {
-        eventSource.close();
-        genBtn.disabled = false;
-        cancelBtn.style.display = 'none';
+        if (eventSource) eventSource.close();
+        stopTimer();
+        genBtn.disabled = false; cancelBtn.style.display = 'none';
+        addLog('error', 'Connection lost', '');
     };
 
     cancelBtn.onclick = function() {
         fetch('/generate/cancel', { method: 'POST' });
         cancelBtn.disabled = true;
+        addLog('warn', 'Cancel requested...', '');
     };
 });
 </script>
+{% endif %}
 """)
 
 MYACCOUNTS_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
+<div class="hero">
+    <h1>📁 MY ACCOUNTS</h1>
+    <p>Your generated accounts</p>
+</div>
 <div class="card p-4">
-    <h2>📁 My Accounts</h2>
     {% if accounts %}
     <div class="table-responsive">
-        <table class="table table-dark table-striped">
+        <table class="table table-hover">
             <thead>
                 <tr><th>UID</th><th>Name</th><th>Region</th><th>Status</th><th>Created</th></tr>
             </thead>
@@ -1119,70 +1791,278 @@ MYACCOUNTS_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
                 <tr>
                     <td><code>{{ a[0] }}</code></td>
                     <td>{{ a[2] }}</td>
-                    <td>{{ a[3] }}</td>
+                    <td><span class="badge badge-active">{{ a[3] }}</span></td>
                     <td><span class="badge badge-active">{{ a[4] }}</span></td>
-                    <td>{{ a[5] }}</td>
+                    <td style="color: var(--muted);">{{ a[5] }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
         </table>
     </div>
     {% else %}
-    <p class="text-muted">No accounts generated yet. <a href="/generate">Generate some!</a></p>
+    <div class="text-center py-5">
+        <h3 style="color: var(--muted);">📭 No accounts yet</h3>
+        <p style="color: var(--muted);">Start generating accounts now!</p>
+        <a href="/generate" class="btn btn-primary"><i class="bi bi-rocket-takeoff"></i> Generate</a>
+    </div>
     {% endif %}
 </div>
 """)
 
-PROFILE_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
-<div class="card p-4">
-    <h2>👤 My Profile</h2>
-    <table class="table table-dark">
-        <tr><td>Username</td><td><strong>{{ user[1] }}</strong></td></tr>
-        <tr><td>Role</td><td>{{ '🛡️ Admin' if user[3] else '👤 User' }}</td></tr>
-        <tr><td>Status</td><td>{{ '❌ Banned' if user[4] else '✅ Active' }}</td></tr>
-        <tr><td>Total Generated</td><td>{{ user[5] }}</td></tr>
-        <tr><td>Joined</td><td>{{ user[6] }}</td></tr>
-    </table>
+DOWNLOADS_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
+<div class="hero">
+    <h1>📥 DOWNLOADS</h1>
+    <p>All your generated files (permanent storage)</p>
 </div>
-""")
-
-ADMIN_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
 <div class="card p-4">
-    <h2>🛡️ Admin Panel</h2>
-    <div class="row mt-3">
-        <div class="col-md-3"><div class="card p-3 text-center"><h5>👥 Users</h5><h3>{{ stats.total_users }}</h3></div></div>
-        <div class="col-md-3"><div class="card p-3 text-center"><h5>🚫 Banned</h5><h3>{{ stats.banned_users }}</h3></div></div>
-        <div class="col-md-3"><div class="card p-3 text-center"><h5>🎯 Accounts</h5><h3>{{ stats.total_accounts }}</h3></div></div>
-        <div class="col-md-3"><div class="card p-3 text-center"><h5>✅ Active</h5><h3>{{ stats.active_accounts }}</h3></div></div>
-    </div>
-    <hr>
-    <h4>👥 Users</h4>
+    {% if files %}
     <div class="table-responsive">
-        <table class="table table-dark table-striped">
-            <thead><tr><th>ID</th><th>Username</th><th>Generated</th><th>Banned</th><th>Action</th></tr></thead>
+        <table class="table table-hover">
+            <thead>
+                <tr><th>Filename</th><th>Type</th><th>Accounts</th><th>Region</th><th>Created</th><th>Action</th></tr>
+            </thead>
             <tbody>
-                {% for u in users %}
+                {% for f in files %}
                 <tr>
-                    <td>{{ u[0] }}</td>
-                    <td>{{ u[1] }}</td>
-                    <td>{{ u[2] }}</td>
-                    <td>{{ '❌' if u[3] else '✅' }}</td>
+                    <td><code>{{ f[0] }}</code></td>
                     <td>
-                        {% if u[3] %}
-                        <a href="/admin/unban/{{ u[0] }}" class="btn btn-sm btn-success">Unban</a>
+                        {% if f[1] == 'txt' %}
+                            <span class="badge badge-info">TXT</span>
                         {% else %}
-                        <a href="/admin/ban/{{ u[0] }}" class="btn btn-sm btn-danger">Ban</a>
+                            <span class="badge badge-warn">JSON</span>
                         {% endif %}
+                    </td>
+                    <td>{{ f[2] }}</td>
+                    <td><span class="badge badge-active">{{ f[3] }}</span></td>
+                    <td style="color: var(--muted);">{{ f[4] }}</td>
+                    <td>
+                        <a href="/download/{{ f[0] }}" class="btn btn-primary btn-sm">
+                            <i class="bi bi-download"></i> Download
+                        </a>
                     </td>
                 </tr>
                 {% endfor %}
             </tbody>
         </table>
     </div>
+    {% else %}
+    <div class="text-center py-5">
+        <h3 style="color: var(--muted);">📭 No files yet</h3>
+        <p style="color: var(--muted);">Generate accounts to create files!</p>
+        <a href="/generate" class="btn btn-primary"><i class="bi bi-rocket-takeoff"></i> Generate</a>
+    </div>
+    {% endif %}
+</div>
+""")
+
+PROFILE_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
+<div class="hero">
+    <h1>👤 PROFILE</h1>
+    <p>Your account information</p>
+</div>
+<div class="row g-3">
+    <div class="col-md-4">
+        <div class="stat-box">
+            <h5><i class="bi bi-person-circle"></i> Username</h5>
+            <h2 style="font-size:1.5rem;">{{ user[1] }}</h2>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="stat-box">
+            <h5><i class="bi bi-shield"></i> Role</h5>
+            <span class="badge badge-active" style="font-size:1rem; padding:10px 20px;">
+                {{ '🛡️ Admin' if user[3] else '👤 User' }}
+            </span>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="stat-box">
+            <h5><i class="bi bi-check-circle"></i> Status</h5>
+            <span class="badge {{ 'badge-banned' if user[4] else 'badge-active' }}" style="font-size:1rem; padding:10px 20px;">
+                {{ '❌ Banned' if user[4] else '✅ Active' }}
+            </span>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="stat-box">
+            <h5><i class="bi bi-trophy"></i> Total Generated</h5>
+            <h2>{{ user[5] }}</h2>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="stat-box">
+            <h5><i class="bi bi-calendar"></i> Member Since</h5>
+            <p class="mb-0" style="color: var(--text); font-size:1.1rem;">{{ user[6] }}</p>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="stat-box">
+            <h5><i class="bi bi-globe"></i> Last IP</h5>
+            <p class="mb-0" style="color: var(--cyan);"><code>{{ user[7] or 'Unknown' }}</code></p>
+        </div>
+    </div>
+</div>
+""")
+
+ADMIN_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
+<div class="hero">
+    <h1>🛡️ ADMIN PANEL</h1>
+    <p>Complete management dashboard</p>
+</div>
+<div class="row g-3">
+    <div class="col-md-2">
+        <div class="stat-box"><h5><i class="bi bi-people"></i> Users</h5><h2>{{ stats.total_users }}</h2></div>
+    </div>
+    <div class="col-md-2">
+        <div class="stat-box"><h5><i class="bi bi-slash-circle"></i> Banned</h5><h2 style="color: var(--red);">{{ stats.banned_users }}</h2></div>
+    </div>
+    <div class="col-md-2">
+        <div class="stat-box"><h5><i class="bi bi-trophy"></i> Accounts</h5><h2 style="color: var(--green);">{{ stats.total_accounts }}</h2></div>
+    </div>
+    <div class="col-md-2">
+        <div class="stat-box"><h5><i class="bi bi-globe"></i> IPs</h5><h2>{{ stats.total_ips }}</h2></div>
+    </div>
+    <div class="col-md-2">
+        <div class="stat-box"><h5><i class="bi bi-lock"></i> Blocked IPs</h5><h2 style="color: var(--red);">{{ stats.blocked_ips }}</h2></div>
+    </div>
+    <div class="col-md-2">
+        <div class="stat-box"><h5><i class="bi bi-file-earmark"></i> Files</h5><h2>{{ stats.total_files }}</h2></div>
+    </div>
+</div>
+
+<div class="glow-divider"></div>
+
+<ul class="nav nav-tabs" id="adminTabs" role="tablist">
+    <li class="nav-item"><a class="nav-link active" data-bs-toggle="tab" href="#tab-users">👥 Users</a></li>
+    <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-ips">🌐 IP Records</a></li>
+    <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-files">📁 Files</a></li>
+</ul>
+<div class="tab-content mt-3">
+    <div class="tab-pane fade show active" id="tab-users">
+        <div class="card p-4">
+            <h3 style="font-family: Orbitron;">👥 Users</h3>
+            <div class="table-responsive">
+                <table class="table table-hover">
+                    <thead>
+                        <tr><th>ID</th><th>Username</th><th>Generated</th><th>Status</th><th>Last IP</th><th>Joined</th><th>Action</th></tr>
+                    </thead>
+                    <tbody>
+                        {% for u in users %}
+                        <tr>
+                            <td><code>{{ u[0] }}</code></td>
+                            <td><strong>{{ u[1] }}</strong></td>
+                            <td>{{ u[2] }}</td>
+                            <td>
+                                {% if u[3] %}
+                                    <span class="badge badge-banned">Banned</span>
+                                {% else %}
+                                    <span class="badge badge-active">Active</span>
+                                {% endif %}
+                            </td>
+                            <td><code>{{ u[5] or '-' }}</code></td>
+                            <td style="color: var(--muted);">{{ u[4] }}</td>
+                            <td>
+                                {% if u[3] %}
+                                <a href="/admin/unban/{{ u[0] }}" class="btn btn-sm btn-success">Unban</a>
+                                {% else %}
+                                <a href="/admin/ban/{{ u[0] }}" class="btn btn-sm btn-danger">Ban</a>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    <div class="tab-pane fade" id="tab-ips">
+        <div class="card p-4">
+            <h3 style="font-family: Orbitron;">🌐 IP Records</h3>
+            <p style="color: var(--muted);">1 IP = 1 Account. Unblock an IP to allow a new account.</p>
+            <form method="POST" action="/admin/ip/add" class="d-flex gap-2 mb-3">
+                <input type="text" name="ip_address" class="form-control" placeholder="Enter IP to allow (e.g. 192.168.1.1)" required>
+                <button type="submit" class="btn btn-warning"><i class="bi bi-plus-circle"></i> Allow IP</button>
+            </form>
+            <div class="table-responsive">
+                <table class="table table-hover">
+                    <thead>
+                        <tr><th>IP Address</th><th>User ID</th><th>Account UID</th><th>Created</th><th>Status</th><th>Action</th></tr>
+                    </thead>
+                    <tbody>
+                        {% for ip in ips %}
+                        <tr>
+                            <td><code>{{ ip[1] }}</code></td>
+                            <td>{{ ip[2] or '-' }}</td>
+                            <td><code>{{ ip[3] or '-' }}</code></td>
+                            <td style="color: var(--muted);">{{ ip[4] }}</td>
+                            <td>
+                                {% if ip[6] %}
+                                    <span class="badge badge-active">✅ Unblocked</span>
+                                {% elif ip[5] %}
+                                    <span class="badge badge-banned">🚫 Blocked</span>
+                                {% else %}
+                                    <span class="badge badge-warn">⚠️ Has Account</span>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if ip[6] %}
+                                <a href="/admin/ip/block/{{ ip[1] }}" class="btn btn-sm btn-danger">Block</a>
+                                {% else %}
+                                <a href="/admin/ip/unblock/{{ ip[1] }}" class="btn btn-sm btn-success">Unblock</a>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    <div class="tab-pane fade" id="tab-files">
+        <div class="card p-4">
+            <h3 style="font-family: Orbitron;">📁 All Files</h3>
+            <div class="table-responsive">
+                <table class="table table-hover">
+                    <thead>
+                        <tr><th>Filename</th><th>Type</th><th>Accounts</th><th>Region</th><th>Owner</th><th>Created</th><th>Action</th></tr>
+                    </thead>
+                    <tbody>
+                        {% for f in files %}
+                        <tr>
+                            <td><code>{{ f[0] }}</code></td>
+                            <td>
+                                {% if f[1] == 'txt' %}
+                                    <span class="badge badge-info">TXT</span>
+                                {% else %}
+                                    <span class="badge badge-warn">JSON</span>
+                                {% endif %}
+                            </td>
+                            <td>{{ f[2] }}</td>
+                            <td><span class="badge badge-active">{{ f[3] }}</span></td>
+                            <td>{{ f[5] or '-' }}</td>
+                            <td style="color: var(--muted);">{{ f[4] }}</td>
+                            <td>
+                                <a href="/download/{{ f[0] }}" class="btn btn-primary btn-sm">
+                                    <i class="bi bi-download"></i>
+                                </a>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
 </div>
 """)
 
 # ==================== ROUTES ====================
+def _render(tpl, **kw):
+    return render_template_string(
+        tpl, year=datetime.now().year, version=BOT_VERSION,
+        dev_telegram=DEV_TELEGRAM, **kw
+    )
+
 @app.route("/")
 def index():
     if "user_id" in session:
@@ -1202,10 +2082,11 @@ def login():
             session["user_id"] = user[0]
             session["username"] = user[1]
             session["is_admin"] = bool(user[3])
-            flash(f"Welcome back, {username}!", "success")
+            db_update_user_ip(user[0], get_client_ip())
+            flash(f"Welcome back, {username}! 🎉", "success")
             return redirect(url_for("dashboard"))
         flash("Invalid username or password.", "danger")
-    return render_template_string(LOGIN_HTML, year=datetime.now().year)
+    return _render(LOGIN_HTML)
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
@@ -1219,7 +2100,7 @@ def register():
             flash("Account created! Please login.", "success")
             return redirect(url_for("login"))
         flash("Username already taken.", "danger")
-    return render_template_string(REGISTER_HTML, year=datetime.now().year)
+    return _render(REGISTER_HTML)
 
 @app.route("/logout")
 def logout():
@@ -1231,63 +2112,138 @@ def logout():
 @login_required
 def dashboard():
     user = db_get_user(session["user_id"])
-    return render_template_string(DASHBOARD_HTML, user=user, year=datetime.now().year)
+    return _render(DASHBOARD_HTML, user=user)
 
 @app.route("/generate")
 @login_required
 def generate_page():
-    return render_template_string(GENERATE_HTML, regions=REGION_LIST, year=datetime.now().year)
+    user_id = session["user_id"]
+    ip = get_client_ip()
+    # Admin bypasses IP limit
+    user = db_get_user(user_id)
+    if user and user[3]:
+        ip_blocked = False; ip_reason = ""
+    else:
+        allowed, reason = db_check_ip_limit(ip)
+        ip_blocked = not allowed
+        ip_reason = reason
+    return _render(GENERATE_HTML, regions=REGION_LIST,
+                   ip_blocked=ip_blocked, ip_reason=ip_reason)
 
 @app.route("/generate/stream")
 @login_required
 def generate_stream():
-    from flask import Response, stream_with_context
     user_id = session["user_id"]
+    username = session.get("username", "N/A")
+    ip = get_client_ip()
     count = min(int(request.args.get("count", 1)), MAX_ACCOUNTS)
     region = request.args.get("region", "BD").upper()
     if region not in REGION_LIST:
         region = "BD"
 
+    user = db_get_user(user_id)
+    is_admin_user = bool(user and user[3])
+
     def event_stream():
+        # IP limit check (unless admin)
+        if not is_admin_user and IP_LIMIT_ENABLED:
+            allowed, reason = db_check_ip_limit(ip)
+            if not allowed:
+                yield f"data: {json.dumps({'type':'ip_blocked','message': reason + ' — আপনার এই IP থেকে একটি অ্যাকাউন্ট তৈরি করা আছে! দয়া করে ডেভেলপারের সাথে যোগাযোগ করুন।','dev_link': DEV_TELEGRAM})}\n\n"
+                return
+
         cancel_flags[user_id] = False
         active_jobs[user_id] = True
         results = []
+        q = log_bus.subscribe(user_id)
+
         yield f"data: {json.dumps({'type':'progress','done':0,'total':count})}\n\n"
-        for i in range(1, count + 1):
+
+        # IP limit for non-admin → only 1 account per IP
+        effective_count = count if is_admin_user else min(count, 1)
+        if not is_admin_user and count > 1:
+            yield f"data: {json.dumps({'type':'log','level':'warn','msg':'IP limit: only 1 account per IP.','detail':'','ts':datetime.now().strftime('%H:%M:%S')})}\n\n"
+
+        for i in range(1, effective_count + 1):
             if cancel_flags.get(user_id):
                 break
+            # Re-check IP limit before each creation
+            if not is_admin_user and IP_LIMIT_ENABLED:
+                allowed, reason = db_check_ip_limit(ip)
+                if not allowed:
+                    yield f"data: {json.dumps({'type':'ip_blocked','message': reason + ' — দয়া করে ডেভেলপারের সাথে যোগাযোগ করুন।','dev_link': DEV_TELEGRAM})}\n\n"
+                    break
+
+            while q:
+                try:
+                    m = q.pop(0)
+                    yield f"data: {json.dumps({'type':'log', **m})}\n\n"
+                except Exception:
+                    break
+
             acc = None
             attempt = 0
             while acc is None:
                 if cancel_flags.get(user_id):
                     break
                 attempt += 1
+                if attempt > 5:
+                    break
                 try:
-                    acc = AccountGenerator.create_one(region=region, prefix=NAME_PREFIX,
-                                                       active_mode=True, user_id=user_id)
-                except Exception:
+                    acc = AccountGenerator.create_one(
+                        region=region, prefix=NAME_PREFIX,
+                        active_mode=True, user_id=user_id
+                    )
+                except Exception as e:
+                    _emit(user_id, "error", "Generation exception", str(e)[:120])
                     acc = None
                 if acc is None and not cancel_flags.get(user_id):
-                    time.sleep(1.0)
+                    time.sleep(0.5)
+
+            while q:
+                try:
+                    m = q.pop(0)
+                    yield f"data: {json.dumps({'type':'log', **m})}\n\n"
+                except Exception:
+                    break
+
             if acc is None:
                 continue
             results.append(acc)
-            db_record_account(user_id, acc)
-            db_log(user_id, "generate", f"uid={acc['uid']} region={region}")
-            yield f"data: {json.dumps({'type':'progress','done':len(results),'total':count})}\n\n"
+            db_record_account(user_id, acc, ip)
+            db_register_ip(ip, user_id, acc["uid"])
+            db_log(user_id, "generate", f"uid={acc['uid']} region={region} ip={ip}")
+            yield f"data: {json.dumps({'type':'progress','done':len(results),'total':effective_count})}\n\n"
 
-        # Write file
+        while q:
+            try:
+                m = q.pop(0)
+                yield f"data: {json.dumps({'type':'log', **m})}\n\n"
+            except Exception:
+                break
+
+        # Write TXT + JSON files (permanent, in ACCOUNTS_DIR)
         file_url = None
+        json_url = None
         if results:
             ts = int(time.time())
-            fname = f"NARUTO_GUEST_{user_id}_{ts}.txt"
-            fpath = os.path.join(ACCOUNTS_DIR, fname)
-            _write_batch_txt_file(results, fpath, {"id": user_id, "username": session.get("username", "N/A")})
-            file_url = f"/download/{fname}"
+            base_name = f"NARUTO_GUEST_{user_id}_{ts}"
+            txt_name = f"{base_name}.txt"
+            json_name = f"{base_name}.json"
+            txt_path = os.path.join(ACCOUNTS_DIR, txt_name)
+            json_path = os.path.join(ACCOUNTS_DIR, json_name)
+            user_info = {"id": user_id, "username": username}
+            if _write_batch_txt_file(results, txt_path, user_info):
+                db_record_file(user_id, txt_name, "txt", len(results), region)
+                file_url = f"/download/{txt_name}"
+            if _write_batch_json_file(results, json_path, user_info):
+                db_record_file(user_id, json_name, "json", len(results), region)
+                json_url = f"/download/{json_name}"
 
         active_jobs[user_id] = False
         cancelled = cancel_flags.get(user_id, False)
-        yield f"data: {json.dumps({'type':'done','created':len(results),'cancelled':cancelled,'file_url':file_url})}\n\n"
+        log_bus.unsubscribe(user_id, q)
+        yield f"data: {json.dumps({'type':'done','created':len(results),'cancelled':cancelled,'file_url':file_url,'json_url':json_url})}\n\n"
 
     return Response(stream_with_context(event_stream()), mimetype="text/event-stream")
 
@@ -1300,31 +2256,51 @@ def generate_cancel():
 @app.route("/download/<filename>")
 @login_required
 def download_file(filename):
-    # Security: only allow files in ACCOUNTS_DIR
     safe = os.path.basename(filename)
     fpath = os.path.join(ACCOUNTS_DIR, safe)
     if not os.path.exists(fpath):
         abort(404)
+    # Security: ensure logged-in user owns the file (or is admin)
+    user = db_get_user(session["user_id"])
+    is_admin_user = bool(user and user[3])
+    if not is_admin_user:
+        # Check ownership via DB
+        try:
+            conn = _db_connect(); c = conn.cursor()
+            c.execute("SELECT user_id FROM files WHERE filename = ?", (safe,))
+            row = c.fetchone(); conn.close()
+            if row and row[0] != session["user_id"]:
+                abort(403)
+        except Exception:
+            abort(403)
     return send_file(fpath, as_attachment=True, download_name=safe)
 
 @app.route("/myaccounts")
 @login_required
 def myaccounts():
     accounts = db_get_user_accounts(session["user_id"], 50)
-    return render_template_string(MYACCOUNTS_HTML, accounts=accounts, year=datetime.now().year)
+    return _render(MYACCOUNTS_HTML, accounts=accounts)
+
+@app.route("/downloads")
+@login_required
+def downloads():
+    files = db_get_user_files(session["user_id"], 100)
+    return _render(DOWNLOADS_HTML, files=files)
 
 @app.route("/profile")
 @login_required
 def profile():
     user = db_get_user(session["user_id"])
-    return render_template_string(PROFILE_HTML, user=user, year=datetime.now().year)
+    return _render(PROFILE_HTML, user=user)
 
 @app.route("/admin")
 @admin_required
 def admin_panel():
     stats = db_get_global_stats()
     users = db_get_all_users()
-    return render_template_string(ADMIN_HTML, stats=stats, users=users, year=datetime.now().year)
+    ips = db_get_all_ips()
+    files = db_get_all_files(100)
+    return _render(ADMIN_HTML, stats=stats, users=users, ips=ips, files=files)
 
 @app.route("/admin/ban/<int:uid>")
 @admin_required
@@ -1340,16 +2316,114 @@ def admin_unban(uid):
     flash(f"User {uid} unbanned.", "success")
     return redirect(url_for("admin_panel"))
 
+@app.route("/admin/ip/unblock/<path:ip>")
+@admin_required
+def admin_ip_unblock(ip):
+    ok = db_unblock_ip(ip, session["user_id"])
+    if ok:
+        flash(f"IP {ip} unblocked — user can create a new account.", "success")
+    else:
+        flash(f"IP {ip} not found.", "warning")
+    return redirect(url_for("admin_panel"))
+
+@app.route("/admin/ip/block/<path:ip>")
+@admin_required
+def admin_ip_block(ip):
+    ok = db_block_ip(ip)
+    if ok:
+        flash(f"IP {ip} blocked.", "success")
+    else:
+        flash(f"IP {ip} not found.", "warning")
+    return redirect(url_for("admin_panel"))
+
+@app.route("/admin/ip/add", methods=["POST"])
+@admin_required
+def admin_ip_add():
+    ip = request.form.get("ip_address", "").strip()
+    if not ip:
+        flash("IP address required.", "warning")
+        return redirect(url_for("admin_panel"))
+    db_add_ip_manually(ip, session["user_id"])
+    flash(f"IP {ip} added as unblocked. User can create a new account.", "success")
+    return redirect(url_for("admin_panel"))
+
 # ==================== INIT ====================
 def ensure_admin():
-    """Create default admin if not exists."""
     user = db_get_user_by_username(ADMIN_USERNAME)
     if not user:
         db_create_user(ADMIN_USERNAME, ADMIN_PASSWORD, is_admin=1)
         print(f"✅ Default admin created: {ADMIN_USERNAME} / {ADMIN_PASSWORD}")
 
-if __name__ == "__main__":
+# ==================== CLI MODE ====================
+def run_cli():
+    """CLI mode: generate accounts from terminal."""
+    print("=" * 60)
+    print(f"🥷 {BOT_NAME} v{BOT_VERSION} — CLI MODE")
+    print("=" * 60)
     init_db()
     ensure_admin()
-    print(f"🥷 NARUTO GUEST GENERATOR (Web) running on port {PORT}")
-    app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)
+    while True:
+        try:
+            region = input("\n🌍 Region (e.g. BD, IND, SG) [BD]: ").strip().upper() or "BD"
+            if region not in REGION_LIST:
+                print(f"❌ Invalid region. Available: {', '.join(REGION_LIST)}")
+                continue
+            count_str = input("🔢 Number of accounts [1]: ").strip() or "1"
+            count = int(count_str)
+            if not (1 <= count <= MAX_ACCOUNTS):
+                print(f"❌ Count must be 1–{MAX_ACCOUNTS}")
+                continue
+        except ValueError:
+            print("❌ Invalid input.")
+            continue
+        except KeyboardInterrupt:
+            print("\n👋 Goodbye!")
+            break
+        print(f"\n🚀 Generating {count} account(s) in {region}...\n")
+        results = []
+        for i in range(1, count + 1):
+            print(f"[{i}/{count}] Generating...")
+            acc = AccountGenerator.create_one(region=region, prefix=NAME_PREFIX,
+                                               active_mode=True, user_id=0)
+            if acc:
+                results.append(acc)
+                print(f"   ✅ UID={acc['uid']} | Name={acc['Account_name']} | Status={acc['status']}")
+            else:
+                print(f"   ❌ Failed")
+        if results:
+            ts = int(time.time())
+            txt_path = os.path.join(ACCOUNTS_DIR, f"CLI_GUEST_{ts}.txt")
+            json_path = os.path.join(ACCOUNTS_DIR, f"CLI_GUEST_{ts}.json")
+            _write_batch_txt_file(results, txt_path, {"id": 0, "username": "CLI"})
+            _write_batch_json_file(results, json_path, {"id": 0, "username": "CLI"})
+            print(f"\n📁 Saved: {txt_path}")
+            print(f"📁 Saved: {json_path}")
+        else:
+            print("\n❌ No accounts generated.")
+        again = input("\nGenerate again? (y/N): ").strip().lower()
+        if again != "y":
+            print("👋 Goodbye!")
+            break
+
+# ==================== MAIN ====================
+def main():
+    parser = argparse.ArgumentParser(description="NARUTO GUEST GENERATOR")
+    parser.add_argument("--cli", action="store_true", help="Run in CLI mode")
+    parser.add_argument("--web", action="store_true", help="Run in Web mode (default)")
+    parser.add_argument("--host", default=HOST, help="Web host")
+    parser.add_argument("--port", type=int, default=PORT, help="Web port")
+    args = parser.parse_args()
+
+    init_db()
+    ensure_admin()
+
+    if args.cli:
+        run_cli()
+    else:
+        print(f"🥷 {BOT_NAME} v{BOT_VERSION} — WEB MODE")
+        print(f"🌐 Running on http://{args.host}:{args.port}")
+        print(f"🔐 Admin: {ADMIN_USERNAME} / {ADMIN_PASSWORD}")
+        app.run(host=args.host, port=args.port, debug=False, threaded=True)
+
+if __name__ == "__main__":
+    main()
