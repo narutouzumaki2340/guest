@@ -1,0 +1,6 @@
+flask
+werkzeug
+requests
+httpx
+pycryptodome
+urllib3
