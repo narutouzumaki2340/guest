@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-🥷 NARUTO GUEST GENERATOR — ULTIMATE WEB EDITION v3.0
+🥷 NARUTO GUEST GENERATOR — BLUE NEON EDITION v4.0
 - CLI + Web dual mode (Railway ready)
-- IP detection + 1 IP = 1 account limit
-- Admin IP unblock system
-- Persistent file storage + Download history
-- Advanced Admin Panel
-- Glassmorphism Neon UI
+- Website login IP detection (1 IP = 1 website account)
+- Guest account creation: NO IP block
+- Per-user max 100 accounts per batch
+- Admin IP unblock/block system
+- Persistent TXT + JSON files + Downloads history
+- Smooth blue-neon glassmorphism UI (GPU-accelerated)
 """
 
 import os
@@ -53,7 +54,7 @@ DB_FILE = os.path.join(BASE_DIR, "naruto_web.db")
 ACCOUNTS_DIR = os.path.join(BASE_DIR, "ACCOUNT")
 os.makedirs(ACCOUNTS_DIR, exist_ok=True)
 
-SECRET_KEY = os.environ.get("SECRET_KEY", "naruto-uzumaki-ultimate-secret-change-me")
+SECRET_KEY = os.environ.get("SECRET_KEY", "naruto-uzumaki-blue-neon-secret-change-me")
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "naruto123")
 PORT = int(os.environ.get("PORT", 8080))
@@ -61,13 +62,14 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 
 NAME_PREFIX = "NARUTO_"
 MAX_ACCOUNTS = 9999
+PER_USER_BATCH_LIMIT = 100  # Max accounts per generation batch per user
 DEV_TELEGRAM = "https://t.me/Naruto_Uzumaki2675"
 DEV_NAME = "NARUTO UZUMAKI"
 BOT_NAME = "NARUTO GUEST GENERATOR"
-BOT_VERSION = "3.0.0"
+BOT_VERSION = "4.0.0"
 
-# 1 IP = 1 account limit
-IP_LIMIT_ENABLED = os.environ.get("IP_LIMIT_ENABLED", "1") == "1"
+# Website registration IP limit (1 IP = 1 website account)
+SITE_IP_LIMIT_ENABLED = os.environ.get("SITE_IP_LIMIT_ENABLED", "1") == "1"
 
 # ==================== GARENA CONFIG ====================
 class Config:
@@ -745,7 +747,8 @@ def init_db():
         total_generated INTEGER DEFAULT 0,
         created_at TEXT,
         last_ip TEXT DEFAULT '',
-        last_login TEXT DEFAULT ''
+        last_login TEXT DEFAULT '',
+        register_ip TEXT DEFAULT ''
     )""")
     c.execute("""CREATE TABLE IF NOT EXISTS accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -756,11 +759,11 @@ def init_db():
         created_at TEXT,
         ip_address TEXT DEFAULT ''
     )""")
-    c.execute("""CREATE TABLE IF NOT EXISTS ip_records (
+    c.execute("""CREATE TABLE IF NOT EXISTS site_ips (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ip_address TEXT UNIQUE,
         user_id INTEGER,
-        account_uid TEXT,
+        username TEXT,
         created_at TEXT,
         blocked INTEGER DEFAULT 0,
         unblocked_by INTEGER DEFAULT 0,
@@ -793,12 +796,12 @@ def db_log(user_id: int, action: str, detail: str = ""):
         conn.commit(); conn.close()
     except Exception: pass
 
-def db_create_user(username, password, is_admin=0):
+def db_create_user(username, password, is_admin=0, register_ip=""):
     try:
         conn = _db_connect(); c = conn.cursor()
         pw_hash = generate_password_hash(password)
-        c.execute("INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?,?,?,?)",
-                  (username, pw_hash, is_admin, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        c.execute("INSERT INTO users (username, password_hash, is_admin, created_at, register_ip) VALUES (?,?,?,?,?)",
+                  (username, pw_hash, is_admin, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), register_ip))
         conn.commit(); conn.close()
         return True
     except sqlite3.IntegrityError:
@@ -878,7 +881,7 @@ def db_unban_user(user_id: int) -> bool:
 def db_get_all_users() -> List[Tuple]:
     try:
         conn = _db_connect(); c = conn.cursor()
-        c.execute("SELECT id, username, total_generated, banned, created_at, last_ip, last_login FROM users ORDER BY id DESC")
+        c.execute("SELECT id, username, total_generated, banned, created_at, last_ip, last_login, register_ip FROM users ORDER BY id DESC")
         rows = c.fetchall(); conn.close()
         return rows
     except Exception:
@@ -894,15 +897,6 @@ def db_get_user_accounts(user_id: int, limit: int = 20) -> List[Tuple]:
     except Exception:
         return []
 
-def db_get_account(uid: str):
-    try:
-        conn = _db_connect(); c = conn.cursor()
-        c.execute("SELECT * FROM accounts WHERE uid = ? ORDER BY id DESC LIMIT 1", (uid,))
-        r = c.fetchone(); conn.close()
-        return r
-    except Exception:
-        return None
-
 def db_get_global_stats() -> Dict[str, Any]:
     try:
         conn = _db_connect(); c = conn.cursor()
@@ -914,8 +908,8 @@ def db_get_global_stats() -> Dict[str, Any]:
         c.execute("SELECT COUNT(*) FROM accounts WHERE status = 'ACTIVE'"); active = c.fetchone()[0]
         c.execute("SELECT id, username, total_generated FROM users ORDER BY total_generated DESC LIMIT 10")
         top_users = c.fetchall()
-        c.execute("SELECT COUNT(*) FROM ip_records"); total_ips = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM ip_records WHERE blocked = 1"); blocked_ips = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM site_ips"); total_ips = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM site_ips WHERE blocked = 1"); blocked_ips = c.fetchone()[0]
         c.execute("SELECT COUNT(*) FROM files"); total_files = c.fetchone()[0]
         conn.close()
         return {"total_users": total_users, "banned_users": banned_users,
@@ -928,91 +922,80 @@ def db_get_global_stats() -> Dict[str, Any]:
                 "active_accounts": 0, "by_region": [], "top_users": [],
                 "total_ips": 0, "blocked_ips": 0, "total_files": 0}
 
-# ==================== IP LIMIT SYSTEM ====================
-def db_check_ip_limit(ip_address: str) -> Tuple[bool, str]:
-    """
-    Check if this IP can create an account.
-    Returns (allowed, reason)
-    Rules:
-    - If IP already has an account AND not unblocked → block
-    - If IP is in blocked list → block
-    - Admin bypasses limit
-    """
-    if not IP_LIMIT_ENABLED:
+# ==================== SITE IP LIMIT SYSTEM (only for website registration) ====================
+def db_check_site_ip_limit(ip_address: str) -> Tuple[bool, str]:
+    """Check if this IP can register a website account."""
+    if not SITE_IP_LIMIT_ENABLED:
         return True, "IP limit disabled"
     try:
         conn = _db_connect(); c = conn.cursor()
-        c.execute("SELECT blocked, unblocked_by, user_id, account_uid FROM ip_records WHERE ip_address = ?", (ip_address,))
+        c.execute("SELECT blocked, unblocked_by, user_id, username FROM site_ips WHERE ip_address = ?", (ip_address,))
         row = c.fetchone()
         if row:
-            blocked, unblocked_by, owner_user_id, owner_uid = row
-            # If admin unblocked this IP → allow
+            blocked, unblocked_by, owner_user_id, owner_username = row
             if unblocked_by:
                 conn.close()
                 return True, "IP was unblocked by admin"
-            # If blocked → block
             if blocked:
                 conn.close()
                 return False, "IP is blocked"
-            # Already has an account
             conn.close()
-            return False, f"IP already has account (uid={owner_uid or 'N/A'})"
+            return False, f"IP already registered (user: {owner_username or 'N/A'})"
         conn.close()
         return True, "IP allowed"
     except Exception as e:
         return True, f"IP check error: {e}"
 
-def db_register_ip(ip_address: str, user_id: int, account_uid: str):
+def db_register_site_ip(ip_address: str, user_id: int, username: str):
     try:
         conn = _db_connect(); c = conn.cursor()
         c.execute(
-            "INSERT INTO ip_records (ip_address, user_id, account_uid, created_at, blocked) "
+            "INSERT INTO site_ips (ip_address, user_id, username, created_at, blocked) "
             "VALUES (?,?,?,?,0) "
-            "ON CONFLICT(ip_address) DO UPDATE SET user_id=?, account_uid=?, created_at=?",
-            (ip_address, user_id, account_uid,
+            "ON CONFLICT(ip_address) DO UPDATE SET user_id=?, username=?, created_at=?",
+            (ip_address, user_id, username,
              datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-             user_id, account_uid, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+             user_id, username, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         )
         conn.commit(); conn.close()
     except Exception: pass
 
-def db_get_all_ips() -> List[Tuple]:
+def db_get_all_site_ips() -> List[Tuple]:
     try:
         conn = _db_connect(); c = conn.cursor()
-        c.execute("SELECT id, ip_address, user_id, account_uid, created_at, blocked, unblocked_by, unblocked_at FROM ip_records ORDER BY id DESC")
+        c.execute("SELECT id, ip_address, user_id, username, created_at, blocked, unblocked_by, unblocked_at FROM site_ips ORDER BY id DESC")
         rows = c.fetchall(); conn.close()
         return rows
     except Exception:
         return []
 
-def db_block_ip(ip_address: str) -> bool:
+def db_block_site_ip(ip_address: str) -> bool:
     try:
         conn = _db_connect(); c = conn.cursor()
-        c.execute("UPDATE ip_records SET blocked = 1 WHERE ip_address = ?", (ip_address,))
+        c.execute("UPDATE site_ips SET blocked = 1 WHERE ip_address = ?", (ip_address,))
         affected = c.rowcount; conn.commit(); conn.close()
         return affected > 0
     except Exception:
         return False
 
-def db_unblock_ip(ip_address: str, admin_id: int) -> bool:
+def db_unblock_site_ip(ip_address: str, admin_id: int) -> bool:
     try:
         conn = _db_connect(); c = conn.cursor()
-        c.execute("UPDATE ip_records SET blocked = 0, unblocked_by = ?, unblocked_at = ? WHERE ip_address = ?",
+        c.execute("UPDATE site_ips SET blocked = 0, unblocked_by = ?, unblocked_at = ? WHERE ip_address = ?",
                   (admin_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), ip_address))
         affected = c.rowcount; conn.commit(); conn.close()
         return affected > 0
     except Exception:
         return False
 
-def db_add_ip_manually(ip_address: str, admin_id: int):
-    """Add IP as unblocked (so they can create a new account)"""
+def db_allow_site_ip(ip_address: str, admin_id: int):
     try:
         conn = _db_connect(); c = conn.cursor()
         c.execute(
-            "INSERT INTO ip_records (ip_address, user_id, account_uid, created_at, blocked, unblocked_by, unblocked_at) "
+            "INSERT INTO site_ips (ip_address, user_id, username, created_at, blocked, unblocked_by, unblocked_at) "
             "VALUES (?,?,?,?,0,?,?) "
-            "ON CONFLICT(ip_address) DO UPDATE SET blocked=0, unblocked_by=?, unblocked_at=?, account_uid='' ",
-            (ip_address, admin_id, '',
+            "ON CONFLICT(ip_address) DO UPDATE SET blocked=0, unblocked_by=?, unblocked_at=?",
+            (ip_address, admin_id, '-',
              datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
              admin_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
              admin_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -1107,7 +1090,6 @@ app = Flask(__name__)
 app.secret_key = SECRET_KEY
 
 def get_client_ip() -> str:
-    """Get real client IP (behind proxy)."""
     if request.headers.get("X-Forwarded-For"):
         return request.headers.get("X-Forwarded-For").split(",")[0].strip()
     if request.headers.get("X-Real-IP"):
@@ -1140,7 +1122,7 @@ def admin_required(f):
         return f(*args, **kwargs)
     return decorated
 
-# ==================== HTML TEMPLATES ====================
+# ==================== HTML TEMPLATES (BLUE NEON) ====================
 BASE_HTML = """
 <!DOCTYPE html>
 <html lang="en">
@@ -1153,243 +1135,356 @@ BASE_HTML = """
 <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css" rel="stylesheet">
 <style>
     :root {
-        --bg-1: #05060f;
-        --bg-2: #0a0e27;
-        --bg-3: #1a0b2e;
-        --neon: #ff6b35;
-        --neon-2: #ff2e63;
-        --cyan: #00d9ff;
+        --bg-1: #020617;
+        --bg-2: #0a1628;
+        --bg-3: #0f1f3d;
+        --neon: #00d9ff;
+        --neon-2: #0088ff;
+        --neon-3: #4d7cff;
         --green: #00ff88;
         --yellow: #ffcc00;
         --red: #ff4444;
-        --card: rgba(15, 20, 45, 0.65);
-        --border: rgba(255, 107, 53, 0.25);
-        --text: #e8e8f0;
-        --muted: #8a8aa8;
+        --card: rgba(10, 22, 40, 0.55);
+        --border: rgba(0, 217, 255, 0.25);
+        --text: #e8f0ff;
+        --muted: #7a8fb5;
     }
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
-        background: radial-gradient(circle at 15% 20%, #1a0b2e 0%, transparent 45%),
-                    radial-gradient(circle at 85% 80%, #0a1e3a 0%, transparent 45%),
-                    linear-gradient(135deg, var(--bg-1), var(--bg-2) 50%, var(--bg-3));
-        background-attachment: fixed;
+        background: #020617;
         color: var(--text);
         font-family: 'Rajdhani', 'Segoe UI', sans-serif;
         min-height: 100vh;
         position: relative;
         overflow-x: hidden;
+        will-change: auto;
     }
+    /* Static gradient background (no repaint) */
     body::before {
         content: '';
         position: fixed; inset: 0;
-        background-image:
-            linear-gradient(rgba(255,107,53,0.03) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(255,107,53,0.03) 1px, transparent 1px);
-        background-size: 40px 40px;
-        pointer-events: none; z-index: 0;
+        background:
+            radial-gradient(circle at 15% 20%, rgba(15, 31, 61, 0.9) 0%, transparent 45%),
+            radial-gradient(circle at 85% 80%, rgba(10, 30, 60, 0.9) 0%, transparent 45%),
+            linear-gradient(135deg, #020617, #0a1628 50%, #0f1f3d);
+        z-index: -2;
     }
+    /* Subtle static grid */
     body::after {
         content: '';
-        position: fixed; top: -50%; left: -50%;
-        width: 200%; height: 200%;
-        background: conic-gradient(from 0deg at 50% 50%,
-            transparent 0deg, rgba(255,107,53,0.08) 60deg,
-            transparent 120deg, rgba(0,217,255,0.06) 180deg,
-            transparent 240deg, rgba(255,46,99,0.08) 300deg, transparent 360deg);
-        animation: rotate-bg 30s linear infinite;
-        pointer-events: none; z-index: 0;
+        position: fixed; inset: 0;
+        background-image:
+            linear-gradient(rgba(0, 217, 255, 0.025) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(0, 217, 255, 0.025) 1px, transparent 1px);
+        background-size: 48px 48px;
+        pointer-events: none;
+        z-index: -1;
     }
-    @keyframes rotate-bg { to { transform: rotate(360deg); } }
     .container, .navbar, .footer { position: relative; z-index: 2; }
 
+    /* Navbar */
     .navbar {
-        background: rgba(5, 6, 15, 0.75) !important;
-        backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
-        border-bottom: 1px solid var(--border); padding: 12px 0;
+        background: rgba(2, 6, 23, 0.75) !important;
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
+        border-bottom: 1px solid var(--border);
+        padding: 12px 0;
     }
     .navbar-brand {
-        font-family: 'Orbitron', sans-serif; font-weight: 900; font-size: 1.4rem;
-        background: linear-gradient(135deg, var(--neon), var(--neon-2), var(--cyan));
-        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-        background-clip: text; letter-spacing: 1px;
-        text-shadow: 0 0 30px rgba(255,107,53,0.4);
+        font-family: 'Orbitron', sans-serif;
+        font-weight: 900;
+        font-size: 1.4rem;
+        background: linear-gradient(135deg, var(--neon), var(--neon-2), var(--neon-3));
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        background-clip: text;
+        letter-spacing: 1px;
     }
     .nav-link {
-        color: var(--text) !important; font-weight: 600;
-        padding: 8px 14px !important; border-radius: 8px;
-        transition: all 0.25s; position: relative;
+        color: var(--text) !important;
+        font-weight: 600;
+        padding: 8px 14px !important;
+        border-radius: 8px;
+        transition: color 0.2s ease, background-color 0.2s ease;
     }
     .nav-link:hover {
         color: var(--neon) !important;
-        background: rgba(255,107,53,0.1);
-        text-shadow: 0 0 12px rgba(255,107,53,0.6);
+        background: rgba(0, 217, 255, 0.08);
     }
 
+    /* Cards */
     .card {
         background: var(--card);
-        backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
-        border: 1px solid var(--border); border-radius: 16px;
-        box-shadow: 0 8px 32px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.05);
-        transition: all 0.3s;
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.35);
+        transition: border-color 0.25s ease, box-shadow 0.25s ease;
     }
     .card:hover {
-        border-color: rgba(255,107,53,0.5);
-        box-shadow: 0 12px 40px rgba(255,107,53,0.15), inset 0 1px 0 rgba(255,255,255,0.08);
+        border-color: rgba(0, 217, 255, 0.5);
+        box-shadow: 0 12px 40px rgba(0, 217, 255, 0.12);
     }
 
+    /* Buttons */
     .btn {
-        font-family: 'Rajdhani', sans-serif; font-weight: 700;
-        letter-spacing: 0.5px; border-radius: 10px;
-        transition: all 0.25s; border: none;
+        font-family: 'Rajdhani', sans-serif;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+        border-radius: 10px;
+        transition: transform 0.15s ease, box-shadow 0.2s ease, background-color 0.2s ease;
+        border: none;
     }
     .btn-primary {
         background: linear-gradient(135deg, var(--neon), var(--neon-2));
-        color: #fff; box-shadow: 0 4px 20px rgba(255,107,53,0.4);
+        color: #001a2e;
+        box-shadow: 0 4px 18px rgba(0, 217, 255, 0.35);
     }
     .btn-primary:hover {
         background: linear-gradient(135deg, var(--neon-2), var(--neon));
-        color: #fff; transform: translateY(-2px);
-        box-shadow: 0 8px 30px rgba(255,107,53,0.6);
+        color: #001a2e;
+        transform: translateY(-2px);
+        box-shadow: 0 8px 28px rgba(0, 217, 255, 0.55);
     }
-    .btn-outline-light { border: 1px solid rgba(255,255,255,0.25); color: var(--text); }
-    .btn-outline-light:hover { background: rgba(255,107,53,0.15); border-color: var(--neon); color: var(--neon); }
-    .btn-success { background: linear-gradient(135deg, #00b359, #00ff88); color: #000; box-shadow: 0 4px 20px rgba(0,255,136,0.3); }
-    .btn-danger { background: linear-gradient(135deg, #cc0000, #ff4444); color: #fff; box-shadow: 0 4px 20px rgba(255,68,68,0.3); }
-    .btn-danger:hover { transform: translateY(-2px); box-shadow: 0 8px 30px rgba(255,68,68,0.5); }
-    .btn-warning { background: linear-gradient(135deg, #cc9900, #ffcc00); color: #000; box-shadow: 0 4px 20px rgba(255,204,0,0.3); }
+    .btn-outline-light {
+        border: 1px solid rgba(255,255,255,0.22);
+        color: var(--text);
+    }
+    .btn-outline-light:hover {
+        background: rgba(0, 217, 255, 0.12);
+        border-color: var(--neon);
+        color: var(--neon);
+    }
+    .btn-success {
+        background: linear-gradient(135deg, #00b359, #00ff88);
+        color: #001a0e;
+        box-shadow: 0 4px 18px rgba(0, 255, 136, 0.3);
+    }
+    .btn-danger {
+        background: linear-gradient(135deg, #cc0000, #ff4444);
+        color: #fff;
+        box-shadow: 0 4px 18px rgba(255, 68, 68, 0.3);
+    }
+    .btn-danger:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 8px 28px rgba(255, 68, 68, 0.5);
+    }
+    .btn-warning {
+        background: linear-gradient(135deg, #cc9900, #ffcc00);
+        color: #1a1300;
+        box-shadow: 0 4px 18px rgba(255, 204, 0, 0.3);
+    }
 
+    /* Forms */
     .form-control, .form-select {
-        background: rgba(5, 6, 15, 0.7);
-        border: 1px solid rgba(255,107,53,0.2);
-        color: var(--text); border-radius: 10px;
-        padding: 12px 16px; font-family: 'Rajdhani', sans-serif; font-weight: 500;
+        background: rgba(2, 6, 23, 0.75);
+        border: 1px solid rgba(0, 217, 255, 0.22);
+        color: var(--text);
+        border-radius: 10px;
+        padding: 12px 16px;
+        font-family: 'Rajdhani', sans-serif;
+        font-weight: 500;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
     }
     .form-control:focus, .form-select:focus {
-        background: rgba(5, 6, 15, 0.9);
-        border-color: var(--neon); color: var(--text);
-        box-shadow: 0 0 0 3px rgba(255,107,53,0.2);
+        background: rgba(2, 6, 23, 0.95);
+        border-color: var(--neon);
+        color: var(--text);
+        box-shadow: 0 0 0 3px rgba(0, 217, 255, 0.18);
     }
     .form-control::placeholder { color: var(--muted); }
-    .form-label { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 0.85rem; letter-spacing: 1px; }
+    .form-label {
+        color: var(--muted);
+        font-weight: 600;
+        text-transform: uppercase;
+        font-size: 0.85rem;
+        letter-spacing: 1px;
+    }
 
-    .alert { border-radius: 12px; border: 1px solid; backdrop-filter: blur(10px); }
-    .alert-success { background: rgba(0,255,136,0.1); border-color: rgba(0,255,136,0.4); color: var(--green); }
-    .alert-danger { background: rgba(255,68,68,0.1); border-color: rgba(255,68,68,0.4); color: #ff8888; }
-    .alert-warning { background: rgba(255,204,0,0.1); border-color: rgba(255,204,0,0.4); color: var(--yellow); }
-    .alert-info { background: rgba(0,217,255,0.1); border-color: rgba(0,217,255,0.4); color: var(--cyan); }
+    /* Alerts */
+    .alert { border-radius: 12px; border: 1px solid; }
+    .alert-success { background: rgba(0, 255, 136, 0.08); border-color: rgba(0, 255, 136, 0.35); color: var(--green); }
+    .alert-danger { background: rgba(255, 68, 68, 0.08); border-color: rgba(255, 68, 68, 0.35); color: #ff8888; }
+    .alert-warning { background: rgba(255, 204, 0, 0.08); border-color: rgba(255, 204, 0, 0.35); color: var(--yellow); }
+    .alert-info { background: rgba(0, 217, 255, 0.08); border-color: rgba(0, 217, 255, 0.35); color: var(--neon); }
 
+    /* Tables */
     .table { color: var(--text); }
     .table thead th {
-        border-color: rgba(255,107,53,0.3); color: var(--neon);
-        font-family: 'Orbitron', sans-serif; font-size: 0.8rem;
-        text-transform: uppercase; letter-spacing: 1px;
+        border-color: rgba(0, 217, 255, 0.28);
+        color: var(--neon);
+        font-family: 'Orbitron', sans-serif;
+        font-size: 0.8rem;
+        text-transform: uppercase;
+        letter-spacing: 1px;
     }
-    .table td { border-color: rgba(255,107,53,0.15); }
-    .table-striped > tbody > tr:nth-of-type(odd) > td { background: rgba(255,255,255,0.02); }
+    .table td { border-color: rgba(0, 217, 255, 0.12); }
+    .table-striped > tbody > tr:nth-of-type(odd) > td { background: rgba(255, 255, 255, 0.015); }
 
+    /* Badges */
     .badge { font-weight: 700; padding: 6px 12px; border-radius: 8px; }
-    .badge-active { background: rgba(0,255,136,0.15); color: var(--green); border: 1px solid rgba(0,255,136,0.4); }
-    .badge-banned { background: rgba(255,68,68,0.15); color: #ff8888; border: 1px solid rgba(255,68,68,0.4); }
-    .badge-info { background: rgba(0,217,255,0.15); color: var(--cyan); border: 1px solid rgba(0,217,255,0.4); }
-    .badge-warn { background: rgba(255,204,0,0.15); color: var(--yellow); border: 1px solid rgba(255,204,0,0.4); }
+    .badge-active { background: rgba(0, 255, 136, 0.12); color: var(--green); border: 1px solid rgba(0, 255, 136, 0.35); }
+    .badge-banned { background: rgba(255, 68, 68, 0.12); color: #ff8888; border: 1px solid rgba(255, 68, 68, 0.35); }
+    .badge-info { background: rgba(0, 217, 255, 0.12); color: var(--neon); border: 1px solid rgba(0, 217, 255, 0.35); }
+    .badge-warn { background: rgba(255, 204, 0, 0.12); color: var(--yellow); border: 1px solid rgba(255, 204, 0, 0.35); }
 
+    /* Progress bar - smooth GPU animated */
     .progress {
-        background: rgba(255,255,255,0.05); border-radius: 10px;
-        height: 22px; overflow: hidden; border: 1px solid rgba(255,107,53,0.2);
+        background: rgba(255, 255, 255, 0.04);
+        border-radius: 10px;
+        height: 22px;
+        overflow: hidden;
+        border: 1px solid rgba(0, 217, 255, 0.18);
     }
     .progress-bar {
-        background: linear-gradient(90deg, var(--neon), var(--neon-2), var(--cyan));
-        background-size: 200% 100%;
-        animation: gradient-shift 2s linear infinite;
-        font-weight: 700; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+        background: linear-gradient(90deg, var(--neon), var(--neon-2), var(--neon-3), var(--neon));
+        background-size: 300% 100%;
+        animation: gradient-shift 3s linear infinite;
+        font-weight: 700;
+        color: #001a2e;
+        transition: width 0.4s ease;
+        will-change: width;
     }
     @keyframes gradient-shift {
         0% { background-position: 0% 50%; }
-        100% { background-position: 200% 50%; }
+        100% { background-position: 300% 50%; }
     }
 
+    /* Log console */
     .log-console {
-        background: #03040a; border: 1px solid rgba(0,217,255,0.3);
-        border-radius: 12px; padding: 14px;
+        background: #01040a;
+        border: 1px solid rgba(0, 217, 255, 0.28);
+        border-radius: 12px;
+        padding: 14px;
         font-family: 'JetBrains Mono', 'Courier New', monospace;
-        font-size: 0.8rem; height: 300px; overflow-y: auto;
-        box-shadow: inset 0 0 30px rgba(0,217,255,0.05);
+        font-size: 0.8rem;
+        height: 320px;
+        overflow-y: auto;
+        box-shadow: inset 0 0 24px rgba(0, 217, 255, 0.04);
     }
     .log-console::-webkit-scrollbar { width: 8px; }
-    .log-console::-webkit-scrollbar-track { background: #0a0e27; border-radius: 4px; }
+    .log-console::-webkit-scrollbar-track { background: #0a1628; border-radius: 4px; }
     .log-console::-webkit-scrollbar-thumb { background: var(--neon); border-radius: 4px; }
     .log-line { padding: 4px 6px; border-radius: 4px; margin-bottom: 2px; line-height: 1.4; word-break: break-word; }
-    .log-line.info { color: #7fa8ff; }
+    .log-line.info { color: #7fb8ff; }
     .log-line.success { color: var(--green); }
     .log-line.warn { color: var(--yellow); }
     .log-line.error { color: #ff6b6b; }
-    .log-line.http { color: var(--cyan); }
+    .log-line.http { color: var(--neon); }
     .log-ts { color: var(--muted); margin-right: 8px; }
 
+    /* Developer FAB - gentle pulse only on shadow (cheap) */
     .dev-fab {
-        position: fixed; bottom: 24px; right: 24px; z-index: 999;
-        display: flex; align-items: center; gap: 10px;
-        padding: 14px 22px;
+        position: fixed;
+        bottom: 24px;
+        right: 24px;
+        z-index: 999;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 13px 20px;
         background: linear-gradient(135deg, #0088cc, #00d9ff);
-        color: #fff; border-radius: 50px; text-decoration: none;
-        font-weight: 700; font-family: 'Rajdhani', sans-serif; letter-spacing: 0.5px;
-        box-shadow: 0 8px 30px rgba(0,217,255,0.5), 0 0 0 0 rgba(0,217,255,0.7);
-        animation: pulse-glow 2.5s infinite; transition: all 0.3s;
+        color: #001a2e;
+        border-radius: 50px;
+        text-decoration: none;
+        font-weight: 700;
+        font-family: 'Rajdhani', sans-serif;
+        letter-spacing: 0.5px;
+        box-shadow: 0 8px 30px rgba(0, 217, 255, 0.45);
+        transition: transform 0.2s ease, box-shadow 0.25s ease;
     }
     .dev-fab:hover {
-        color: #fff; transform: translateY(-4px) scale(1.05);
-        box-shadow: 0 12px 40px rgba(0,217,255,0.8);
+        color: #001a2e;
+        transform: translateY(-3px) scale(1.04);
+        box-shadow: 0 12px 38px rgba(0, 217, 255, 0.7);
     }
-    .dev-fab i { font-size: 1.3rem; }
-    @keyframes pulse-glow {
-        0% { box-shadow: 0 8px 30px rgba(0,217,255,0.5), 0 0 0 0 rgba(0,217,255,0.7); }
-        70% { box-shadow: 0 8px 30px rgba(0,217,255,0.5), 0 0 0 18px rgba(0,217,255,0); }
-        100% { box-shadow: 0 8px 30px rgba(0,217,255,0.5), 0 0 0 0 rgba(0,217,255,0); }
-    }
+    .dev-fab i { font-size: 1.25rem; }
 
+    /* Hero */
     .hero { text-align: center; padding: 40px 20px; }
     .hero h1 {
-        font-family: 'Orbitron', sans-serif; font-weight: 900;
-        font-size: clamp(2rem, 5vw, 3.5rem);
-        background: linear-gradient(135deg, var(--neon), var(--neon-2), var(--cyan));
-        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-        background-clip: text; letter-spacing: 2px; margin-bottom: 10px;
-        text-shadow: 0 0 50px rgba(255,107,53,0.3);
+        font-family: 'Orbitron', sans-serif;
+        font-weight: 900;
+        font-size: clamp(2rem, 5vw, 3.4rem);
+        background: linear-gradient(135deg, var(--neon), var(--neon-2), var(--neon-3));
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        background-clip: text;
+        letter-spacing: 2px;
+        margin-bottom: 10px;
     }
     .hero p { color: var(--muted); font-size: 1.1rem; }
     .glow-divider {
         height: 1px;
-        background: linear-gradient(90deg, transparent, var(--neon), var(--cyan), transparent);
-        margin: 30px 0; opacity: 0.5;
+        background: linear-gradient(90deg, transparent, var(--neon), var(--neon-3), transparent);
+        margin: 30px 0;
+        opacity: 0.5;
     }
     .stat-box {
-        background: rgba(15, 20, 45, 0.6); border: 1px solid var(--border);
-        border-radius: 14px; padding: 22px; text-align: center;
-        transition: all 0.3s;
+        background: rgba(10, 22, 40, 0.6);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 20px;
+        text-align: center;
+        transition: border-color 0.25s ease, transform 0.2s ease;
     }
     .stat-box:hover {
-        border-color: var(--neon); transform: translateY(-3px);
-        box-shadow: 0 10px 30px rgba(255,107,53,0.2);
+        border-color: var(--neon);
+        transform: translateY(-2px);
     }
     .stat-box h2 {
-        font-family: 'Orbitron', sans-serif; font-size: 2rem;
-        color: var(--neon); margin: 0;
+        font-family: 'Orbitron', sans-serif;
+        font-size: 2rem;
+        color: var(--neon);
+        margin: 0;
     }
-    .stat-box h5 { color: var(--muted); font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px; }
+    .stat-box h5 {
+        color: var(--muted);
+        font-size: 0.82rem;
+        text-transform: uppercase;
+        letter-spacing: 1px;
+        margin-bottom: 8px;
+    }
 
     .footer {
-        text-align: center; padding: 30px 20px;
-        color: var(--muted); font-size: 0.85rem;
-        border-top: 1px solid var(--border); margin-top: 60px;
-        background: rgba(5,6,15,0.5);
+        text-align: center;
+        padding: 30px 20px;
+        color: var(--muted);
+        font-size: 0.85rem;
+        border-top: 1px solid var(--border);
+        margin-top: 60px;
+        background: rgba(2, 6, 23, 0.5);
     }
     .footer a { color: var(--neon); text-decoration: none; }
     .footer a:hover { text-decoration: underline; }
-    code { color: var(--cyan); background: rgba(0,217,255,0.1); padding: 2px 6px; border-radius: 4px; }
+    code { color: var(--neon); background: rgba(0, 217, 255, 0.08); padding: 2px 6px; border-radius: 4px; }
+
+    /* Nav tabs */
+    .nav-tabs { border-bottom: 1px solid var(--border); }
+    .nav-tabs .nav-link {
+        border: none;
+        color: var(--muted) !important;
+        background: transparent;
+    }
+    .nav-tabs .nav-link.active {
+        color: var(--neon) !important;
+        background: rgba(0, 217, 255, 0.08);
+        border-bottom: 2px solid var(--neon);
+    }
 
     @media (max-width: 768px) {
-        .dev-fab { padding: 12px 16px; font-size: 0.9rem; }
+        .dev-fab { padding: 11px 14px; font-size: 0.85rem; }
         .dev-fab span { display: none; }
+    }
+
+    /* Reduce motion for accessibility + low-power devices */
+    @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+            animation: none !important;
+            transition: none !important;
+        }
     }
 </style>
 </head>
@@ -1478,7 +1573,11 @@ REGISTER_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
         <div class="card p-4">
             <div class="hero">
                 <h1>📝 REGISTER</h1>
-                <p>Create a new account</p>
+                <p>Create your website account</p>
+            </div>
+            <div class="alert alert-info mb-3">
+                <i class="bi bi-info-circle"></i> <strong>1 IP = 1 Website Account</strong><br>
+                <small>Each IP address can register only 1 website account. Contact developer to lift this limit.</small>
             </div>
             <form method="POST">
                 <div class="mb-3">
@@ -1522,7 +1621,7 @@ DASHBOARD_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
     <div class="col-md-3">
         <div class="stat-box">
             <h5><i class="bi bi-globe"></i> Your IP</h5>
-            <p class="mb-0" style="color: var(--cyan);"><code>{{ user[7] or 'Unknown' }}</code></p>
+            <p class="mb-0" style="color: var(--neon);"><code>{{ user[7] or 'Unknown' }}</code></p>
         </div>
     </div>
     <div class="col-md-3">
@@ -1551,27 +1650,18 @@ GENERATE_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
     <h1>🚀 GENERATE ACCOUNTS</h1>
     <p>Create Free Fire guest accounts with live status</p>
 </div>
-{% if ip_blocked %}
-<div class="card p-4 text-center" style="border-color: var(--red);">
-    <h2 style="color: var(--red); font-family: Orbitron;">🚫 IP LIMIT REACHED</h2>
-    <p style="font-size:1.1rem;">{{ ip_reason }}</p>
-    <div class="alert alert-warning mt-3">
-        <h5><i class="bi bi-exclamation-triangle"></i> আপনার এই IP থেকে একটি অ্যাকাউন্ট তৈরি করা আছে!</h5>
-        <p class="mb-2">আপনার যদি নতুন অ্যাকাউন্ট প্রয়োজন হয়, দয়া করে ডেভেলপারের সাথে যোগাযোগ করুন।</p>
-        <a href="{{ dev_telegram }}" target="_blank" class="btn btn-primary btn-lg mt-2">
-            <i class="bi bi-telegram"></i> Contact Developer
-        </a>
-    </div>
+<div class="alert alert-info mb-3">
+    <i class="bi bi-info-circle"></i> <strong>Per Batch Limit: {{ batch_limit }} accounts</strong>
+    — Need more? <a href="{{ dev_telegram }}" target="_blank" style="color: var(--neon); font-weight:700;">Contact Developer</a>
 </div>
-{% else %}
 <div class="row g-3">
     <div class="col-lg-7">
         <div class="card p-4">
             <form id="genForm">
                 <div class="mb-3">
-                    <label class="form-label"><i class="bi bi-hash"></i> Number of Accounts (1–9999)</label>
-                    <input type="number" name="count" id="count" class="form-control" min="1" max="9999" value="1" required>
-                    <small style="color: var(--muted);">Each IP can create 1 account only.</small>
+                    <label class="form-label"><i class="bi bi-hash"></i> Number of Accounts (1–{{ batch_limit }})</label>
+                    <input type="number" name="count" id="count" class="form-control" min="1" max="{{ batch_limit }}" value="5" required>
+                    <small style="color: var(--muted);">Max {{ batch_limit }} per batch. Need more? Contact Developer.</small>
                 </div>
                 <div class="mb-3">
                     <label class="form-label"><i class="bi bi-globe"></i> Region</label>
@@ -1581,13 +1671,18 @@ GENERATE_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
                         {% endfor %}
                     </select>
                 </div>
-                <div class="d-flex gap-2">
+                <div class="d-flex gap-2 flex-wrap">
                     <button type="submit" class="btn btn-primary flex-fill py-2" id="genBtn">
                         <i class="bi bi-play-fill"></i> Start Generation
                     </button>
                     <button type="button" class="btn btn-danger py-2" id="cancelBtn" style="display:none;">
                         <i class="bi bi-x-circle"></i> Cancel
                     </button>
+                </div>
+                <div class="mt-3">
+                    <a href="{{ dev_telegram }}" target="_blank" class="btn btn-warning w-100">
+                        <i class="bi bi-telegram"></i> Need More? Contact Developer
+                    </a>
                 </div>
             </form>
             <div id="progressWrap" class="mt-4" style="display:none;">
@@ -1660,8 +1755,9 @@ function addLog(level, msg, detail, ts) {
 
 function updateStats(count) {
     const pct = Math.min(100, Math.round((created / count) * 100));
-    document.getElementById('progressBar').style.width = pct + '%';
-    document.getElementById('progressBar').textContent = pct + '%';
+    const bar = document.getElementById('progressBar');
+    bar.style.width = pct + '%';
+    bar.textContent = pct + '%';
     document.getElementById('progressPct').textContent = pct + '%';
     document.getElementById('createdCount').textContent = created;
     document.getElementById('failedCount').textContent = failed;
@@ -1673,9 +1769,8 @@ function updateStats(count) {
 
 function startTimer(count) {
     clearInterval(timerInterval);
-    timerInterval = setInterval(() => updateStats(count), 500);
+    timerInterval = setInterval(() => updateStats(count), 700);
 }
-
 function stopTimer() { clearInterval(timerInterval); }
 
 document.getElementById('genForm').addEventListener('submit', function(e) {
@@ -1688,6 +1783,8 @@ document.getElementById('genForm').addEventListener('submit', function(e) {
     const result = document.getElementById('result');
     const consoleEl = document.getElementById('logConsole');
 
+    if (count < 1) { alert('Please enter at least 1'); return; }
+
     genBtn.disabled = true;
     cancelBtn.style.display = 'inline-block';
     cancelBtn.disabled = false;
@@ -1696,8 +1793,9 @@ document.getElementById('genForm').addEventListener('submit', function(e) {
     consoleEl.innerHTML = '';
     created = 0; failed = 0;
     startTime = Date.now();
-    document.getElementById('progressBar').style.width = '0%';
-    document.getElementById('progressBar').textContent = '0%';
+    const bar = document.getElementById('progressBar');
+    bar.style.width = '0%';
+    bar.textContent = '0%';
     document.getElementById('progressPct').textContent = '0%';
     document.getElementById('createdCount').textContent = '0';
     document.getElementById('failedCount').textContent = '0';
@@ -1717,16 +1815,6 @@ document.getElementById('genForm').addEventListener('submit', function(e) {
         } else if (data.type === 'progress') {
             created = data.done;
             updateStats(count);
-        } else if (data.type === 'ip_blocked') {
-            eventSource.close(); stopTimer();
-            genBtn.disabled = false; cancelBtn.style.display = 'none';
-            result.innerHTML = `<div class="alert alert-warning">
-                <h5>🚫 IP Limit Reached</h5>
-                <p>${data.message}</p>
-                <a href="${data.dev_link}" target="_blank" class="btn btn-primary btn-sm">
-                    <i class="bi bi-telegram"></i> Contact Developer
-                </a>
-            </div>`;
         } else if (data.type === 'done') {
             eventSource.close(); stopTimer();
             genBtn.disabled = false; cancelBtn.style.display = 'none';
@@ -1771,7 +1859,6 @@ document.getElementById('genForm').addEventListener('submit', function(e) {
     };
 });
 </script>
-{% endif %}
 """)
 
 MYACCOUNTS_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
@@ -1898,7 +1985,7 @@ PROFILE_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
     <div class="col-md-4">
         <div class="stat-box">
             <h5><i class="bi bi-globe"></i> Last IP</h5>
-            <p class="mb-0" style="color: var(--cyan);"><code>{{ user[7] or 'Unknown' }}</code></p>
+            <p class="mb-0" style="color: var(--neon);"><code>{{ user[7] or 'Unknown' }}</code></p>
         </div>
     </div>
 </div>
@@ -1920,7 +2007,7 @@ ADMIN_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
         <div class="stat-box"><h5><i class="bi bi-trophy"></i> Accounts</h5><h2 style="color: var(--green);">{{ stats.total_accounts }}</h2></div>
     </div>
     <div class="col-md-2">
-        <div class="stat-box"><h5><i class="bi bi-globe"></i> IPs</h5><h2>{{ stats.total_ips }}</h2></div>
+        <div class="stat-box"><h5><i class="bi bi-globe"></i> Site IPs</h5><h2>{{ stats.total_ips }}</h2></div>
     </div>
     <div class="col-md-2">
         <div class="stat-box"><h5><i class="bi bi-lock"></i> Blocked IPs</h5><h2 style="color: var(--red);">{{ stats.blocked_ips }}</h2></div>
@@ -1934,7 +2021,7 @@ ADMIN_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
 
 <ul class="nav nav-tabs" id="adminTabs" role="tablist">
     <li class="nav-item"><a class="nav-link active" data-bs-toggle="tab" href="#tab-users">👥 Users</a></li>
-    <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-ips">🌐 IP Records</a></li>
+    <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-ips">🌐 Site IPs</a></li>
     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#tab-files">📁 Files</a></li>
 </ul>
 <div class="tab-content mt-3">
@@ -1944,7 +2031,7 @@ ADMIN_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
             <div class="table-responsive">
                 <table class="table table-hover">
                     <thead>
-                        <tr><th>ID</th><th>Username</th><th>Generated</th><th>Status</th><th>Last IP</th><th>Joined</th><th>Action</th></tr>
+                        <tr><th>ID</th><th>Username</th><th>Generated</th><th>Status</th><th>Register IP</th><th>Last IP</th><th>Joined</th><th>Action</th></tr>
                     </thead>
                     <tbody>
                         {% for u in users %}
@@ -1959,6 +2046,7 @@ ADMIN_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
                                     <span class="badge badge-active">Active</span>
                                 {% endif %}
                             </td>
+                            <td><code>{{ u[7] or '-' }}</code></td>
                             <td><code>{{ u[5] or '-' }}</code></td>
                             <td style="color: var(--muted);">{{ u[4] }}</td>
                             <td>
@@ -1977,23 +2065,28 @@ ADMIN_HTML = BASE_HTML.replace("{% block content %}{% endblock %}", """
     </div>
     <div class="tab-pane fade" id="tab-ips">
         <div class="card p-4">
-            <h3 style="font-family: Orbitron;">🌐 IP Records</h3>
-            <p style="color: var(--muted);">1 IP = 1 Account. Unblock an IP to allow a new account.</p>
-            <form method="POST" action="/admin/ip/add" class="d-flex gap-2 mb-3">
-                <input type="text" name="ip_address" class="form-control" placeholder="Enter IP to allow (e.g. 192.168.1.1)" required>
+            <h3 style="font-family: Orbitron;">🌐 Site IP Records</h3>
+            <p style="color: var(--muted);">
+                <strong>Website registration:</strong> 1 IP = 1 website account.
+                Unblock an IP to allow a new website account from that IP.
+                <br>
+                <small>Note: Guest account generation is <strong>NOT</strong> restricted by IP.</small>
+            </p>
+            <form method="POST" action="/admin/ip/allow" class="d-flex gap-2 mb-3 flex-wrap">
+                <input type="text" name="ip_address" class="form-control flex-fill" placeholder="Enter IP to allow (e.g. 192.168.1.1)" required>
                 <button type="submit" class="btn btn-warning"><i class="bi bi-plus-circle"></i> Allow IP</button>
             </form>
             <div class="table-responsive">
                 <table class="table table-hover">
                     <thead>
-                        <tr><th>IP Address</th><th>User ID</th><th>Account UID</th><th>Created</th><th>Status</th><th>Action</th></tr>
+                        <tr><th>IP Address</th><th>Owner</th><th>User ID</th><th>Created</th><th>Status</th><th>Action</th></tr>
                     </thead>
                     <tbody>
                         {% for ip in ips %}
                         <tr>
                             <td><code>{{ ip[1] }}</code></td>
+                            <td>{{ ip[3] or '-' }}</td>
                             <td>{{ ip[2] or '-' }}</td>
-                            <td><code>{{ ip[3] or '-' }}</code></td>
                             <td style="color: var(--muted);">{{ ip[4] }}</td>
                             <td>
                                 {% if ip[6] %}
@@ -2091,16 +2184,28 @@ def login():
 @app.route("/register", methods=["GET", "POST"])
 def register():
     if request.method == "POST":
+        ip = get_client_ip()
+        # Site IP limit check (1 IP = 1 website account)
+        allowed, reason = db_check_site_ip_limit(ip)
+        if not allowed:
+            return _render(REGISTER_HTML, ip_blocked=True, ip_reason=reason, ip_address=ip)
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         if len(username) < 3 or len(password) < 4:
             flash("Username must be 3+ chars and password 4+ chars.", "danger")
             return redirect(url_for("register"))
-        if db_create_user(username, password):
+        if db_create_user(username, password, register_ip=ip):
+            # Register this IP as used
+            user = db_get_user_by_username(username)
+            if user:
+                db_register_site_ip(ip, user[0], username)
             flash("Account created! Please login.", "success")
             return redirect(url_for("login"))
         flash("Username already taken.", "danger")
-    return _render(REGISTER_HTML)
+    # Check on GET too — warn the user upfront
+    ip = get_client_ip()
+    allowed, reason = db_check_site_ip_limit(ip)
+    return _render(REGISTER_HTML, ip_blocked=(not allowed), ip_reason=reason, ip_address=ip)
 
 @app.route("/logout")
 def logout():
@@ -2117,18 +2222,7 @@ def dashboard():
 @app.route("/generate")
 @login_required
 def generate_page():
-    user_id = session["user_id"]
-    ip = get_client_ip()
-    # Admin bypasses IP limit
-    user = db_get_user(user_id)
-    if user and user[3]:
-        ip_blocked = False; ip_reason = ""
-    else:
-        allowed, reason = db_check_ip_limit(ip)
-        ip_blocked = not allowed
-        ip_reason = reason
-    return _render(GENERATE_HTML, regions=REGION_LIST,
-                   ip_blocked=ip_blocked, ip_reason=ip_reason)
+    return _render(GENERATE_HTML, regions=REGION_LIST, batch_limit=PER_USER_BATCH_LIMIT)
 
 @app.route("/generate/stream")
 @login_required
@@ -2141,17 +2235,13 @@ def generate_stream():
     if region not in REGION_LIST:
         region = "BD"
 
-    user = db_get_user(user_id)
-    is_admin_user = bool(user and user[3])
+    # Per-user batch limit
+    if count > PER_USER_BATCH_LIMIT:
+        def err_stream():
+            yield f"data: {json.dumps({'type':'error','message':f'Max {PER_USER_BATCH_LIMIT} accounts per batch. Contact developer for higher limit.'})}\n\n"
+        return Response(stream_with_context(err_stream()), mimetype="text/event-stream")
 
     def event_stream():
-        # IP limit check (unless admin)
-        if not is_admin_user and IP_LIMIT_ENABLED:
-            allowed, reason = db_check_ip_limit(ip)
-            if not allowed:
-                yield f"data: {json.dumps({'type':'ip_blocked','message': reason + ' — আপনার এই IP থেকে একটি অ্যাকাউন্ট তৈরি করা আছে! দয়া করে ডেভেলপারের সাথে যোগাযোগ করুন।','dev_link': DEV_TELEGRAM})}\n\n"
-                return
-
         cancel_flags[user_id] = False
         active_jobs[user_id] = True
         results = []
@@ -2159,21 +2249,9 @@ def generate_stream():
 
         yield f"data: {json.dumps({'type':'progress','done':0,'total':count})}\n\n"
 
-        # IP limit for non-admin → only 1 account per IP
-        effective_count = count if is_admin_user else min(count, 1)
-        if not is_admin_user and count > 1:
-            yield f"data: {json.dumps({'type':'log','level':'warn','msg':'IP limit: only 1 account per IP.','detail':'','ts':datetime.now().strftime('%H:%M:%S')})}\n\n"
-
-        for i in range(1, effective_count + 1):
+        for i in range(1, count + 1):
             if cancel_flags.get(user_id):
                 break
-            # Re-check IP limit before each creation
-            if not is_admin_user and IP_LIMIT_ENABLED:
-                allowed, reason = db_check_ip_limit(ip)
-                if not allowed:
-                    yield f"data: {json.dumps({'type':'ip_blocked','message': reason + ' — দয়া করে ডেভেলপারের সাথে যোগাযোগ করুন।','dev_link': DEV_TELEGRAM})}\n\n"
-                    break
-
             while q:
                 try:
                     m = q.pop(0)
@@ -2190,6 +2268,7 @@ def generate_stream():
                 if attempt > 5:
                     break
                 try:
+                    # NOTE: No IP limit here — guest account generation is unlimited by IP
                     acc = AccountGenerator.create_one(
                         region=region, prefix=NAME_PREFIX,
                         active_mode=True, user_id=user_id
@@ -2211,9 +2290,8 @@ def generate_stream():
                 continue
             results.append(acc)
             db_record_account(user_id, acc, ip)
-            db_register_ip(ip, user_id, acc["uid"])
             db_log(user_id, "generate", f"uid={acc['uid']} region={region} ip={ip}")
-            yield f"data: {json.dumps({'type':'progress','done':len(results),'total':effective_count})}\n\n"
+            yield f"data: {json.dumps({'type':'progress','done':len(results),'total':count})}\n\n"
 
         while q:
             try:
@@ -2260,11 +2338,9 @@ def download_file(filename):
     fpath = os.path.join(ACCOUNTS_DIR, safe)
     if not os.path.exists(fpath):
         abort(404)
-    # Security: ensure logged-in user owns the file (or is admin)
     user = db_get_user(session["user_id"])
     is_admin_user = bool(user and user[3])
     if not is_admin_user:
-        # Check ownership via DB
         try:
             conn = _db_connect(); c = conn.cursor()
             c.execute("SELECT user_id FROM files WHERE filename = ?", (safe,))
@@ -2298,7 +2374,7 @@ def profile():
 def admin_panel():
     stats = db_get_global_stats()
     users = db_get_all_users()
-    ips = db_get_all_ips()
+    ips = db_get_all_site_ips()
     files = db_get_all_files(100)
     return _render(ADMIN_HTML, stats=stats, users=users, ips=ips, files=files)
 
@@ -2319,9 +2395,9 @@ def admin_unban(uid):
 @app.route("/admin/ip/unblock/<path:ip>")
 @admin_required
 def admin_ip_unblock(ip):
-    ok = db_unblock_ip(ip, session["user_id"])
+    ok = db_unblock_site_ip(ip, session["user_id"])
     if ok:
-        flash(f"IP {ip} unblocked — user can create a new account.", "success")
+        flash(f"IP {ip} unblocked — user can register a new website account.", "success")
     else:
         flash(f"IP {ip} not found.", "warning")
     return redirect(url_for("admin_panel"))
@@ -2329,34 +2405,33 @@ def admin_ip_unblock(ip):
 @app.route("/admin/ip/block/<path:ip>")
 @admin_required
 def admin_ip_block(ip):
-    ok = db_block_ip(ip)
+    ok = db_block_site_ip(ip)
     if ok:
         flash(f"IP {ip} blocked.", "success")
     else:
         flash(f"IP {ip} not found.", "warning")
     return redirect(url_for("admin_panel"))
 
-@app.route("/admin/ip/add", methods=["POST"])
+@app.route("/admin/ip/allow", methods=["POST"])
 @admin_required
-def admin_ip_add():
+def admin_ip_allow():
     ip = request.form.get("ip_address", "").strip()
     if not ip:
         flash("IP address required.", "warning")
         return redirect(url_for("admin_panel"))
-    db_add_ip_manually(ip, session["user_id"])
-    flash(f"IP {ip} added as unblocked. User can create a new account.", "success")
+    db_allow_site_ip(ip, session["user_id"])
+    flash(f"IP {ip} allowed. User can register a new website account from this IP.", "success")
     return redirect(url_for("admin_panel"))
 
 # ==================== INIT ====================
 def ensure_admin():
     user = db_get_user_by_username(ADMIN_USERNAME)
     if not user:
-        db_create_user(ADMIN_USERNAME, ADMIN_PASSWORD, is_admin=1)
+        db_create_user(ADMIN_USERNAME, ADMIN_PASSWORD, is_admin=1, register_ip="admin")
         print(f"✅ Default admin created: {ADMIN_USERNAME} / {ADMIN_PASSWORD}")
 
 # ==================== CLI MODE ====================
 def run_cli():
-    """CLI mode: generate accounts from terminal."""
     print("=" * 60)
     print(f"🥷 {BOT_NAME} v{BOT_VERSION} — CLI MODE")
     print("=" * 60)
@@ -2368,7 +2443,7 @@ def run_cli():
             if region not in REGION_LIST:
                 print(f"❌ Invalid region. Available: {', '.join(REGION_LIST)}")
                 continue
-            count_str = input("🔢 Number of accounts [1]: ").strip() or "1"
+            count_str = input(f"🔢 Number of accounts (1-{PER_USER_BATCH_LIMIT}) [1]: ").strip() or "1"
             count = int(count_str)
             if not (1 <= count <= MAX_ACCOUNTS):
                 print(f"❌ Count must be 1–{MAX_ACCOUNTS}")
@@ -2423,6 +2498,7 @@ def main():
         print(f"🥷 {BOT_NAME} v{BOT_VERSION} — WEB MODE")
         print(f"🌐 Running on http://{args.host}:{args.port}")
         print(f"🔐 Admin: {ADMIN_USERNAME} / {ADMIN_PASSWORD}")
+        print(f"🎯 Per-batch limit: {PER_USER_BATCH_LIMIT} accounts")
         app.run(host=args.host, port=args.port, debug=False, threaded=True)
 
 if __name__ == "__main__":
